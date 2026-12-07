@@ -4,8 +4,6 @@ import { MatchState, Player } from '../types';
 import { getConvertedGradeByRank, getTeacherGradebookScore } from '../data/defaultSubjects';
 import { rankNameColor } from '../utils/rankNameColor';
 import { exportHonorCertificateHTML } from '../utils/exportEvidence';
-import { levelFromXp } from '../utils/studentLevel';
-import { awaySourceLabel } from '../utils/antiAiGuard';
 
 interface Props {
   matchState: MatchState;
@@ -19,23 +17,19 @@ interface Props {
   onReturnToSetup: () => void;
   onNewSession?: () => void;
   onResetClass?: () => void;
-  /** XP SAU TRẬN theo deviceId (host tính chung nguồn với đường ghi Firebase).
-   *  Có thì màn kết hiện icon/tên cấp + số XP MỚI; không có thì giữ XP vào phòng. */
-  postMatchXpByDeviceId?: Record<string, number>;
 }
 
 export const GrandFinaleScreen: React.FC<Props> = ({
   matchState,
   activeRoomId,
-  totalQuestions,
+  totalQuestions = 12,
   onReviewMatch,
   onDownloadCSV,
   onPrintPDFEvidence,
   onRestartMatch,
   onReturnToSetup,
   onNewSession,
-  onResetClass,
-  postMatchXpByDeviceId
+  onResetClass
 }) => {
   const [activeTab, setActiveTab] = useState<'DUAL' | 'SCORE' | 'CORRECT'>('DUAL');
   // Mặc định hiển thị Top 10 trên màn hình theo yêu cầu 4, có nút bấm mở rộng để xem toàn bộ cả lớp
@@ -63,23 +57,7 @@ export const GrandFinaleScreen: React.FC<Props> = ({
   }, []);
 
   const allPlayers: Player[] = [...matchState.redPlayers, ...matchState.bluePlayers];
-  // 🛡️ Báo cáo chống AI ngoài: số liệu lấy từ SỔ PHÍA HOST (bản ghi người
-  // chơi — đã đi theo snapshot nên F5 host giữa trận không mất).
-  const awayReportPlayers = allPlayers
-    .filter(p => (p.awayViolations || 0) > 0)
-    .sort((a, b) => (b.awayViolations || 0) - (a.awayViolations || 0));
-  const awayTotalCount = awayReportPlayers.reduce((s, p) => s + (p.awayViolations || 0), 0);
-
-  // XP hiển thị ở màn kết: ưu tiên XP SAU TRẬN trong bảng host gửi xuống —
-  // HS không có deviceId (client cũ) hoặc không có trong bảng thì giữ XP lúc
-  // vào phòng như cũ, không lỗi màn kết.
-  const dispXp = (p: Player): number => {
-    if (p.deviceId && postMatchXpByDeviceId && typeof postMatchXpByDeviceId[p.deviceId] === 'number') {
-      return postMatchXpByDeviceId[p.deviceId];
-    }
-    return p.xp || 0;
-  };
-  const safeTotalQ = Math.max(1, totalQuestions || 1);
+  const safeTotalQ = Math.max(1, totalQuestions || 12);
 
   // 1. BẢNG XẾP HẠNG THEO TỔNG ĐIỂM THI ĐẤU (BXH TRÒ CHƠI - GIỮ NGUYÊN CẤU TRÚC)
   const rankedByScorePlayers = [...allPlayers].sort((a, b) => {
@@ -101,8 +79,8 @@ export const GrandFinaleScreen: React.FC<Props> = ({
   // - Trả về thang điểm 10, chỉ tính (Số câu đúng / Tổng số câu) * 10, làm tròn 1 số lẻ
   // - Xếp điểm thực tế theo thứ tự từ cao đến thấp để ghi vào sổ điểm
   const rankedByCorrectPlayers = [...allPlayers].sort((a, b) => {
-    const scoreA = getTeacherGradebookScore(a.correct || 0, safeTotalQ).grade;
-    const scoreB = getTeacherGradebookScore(b.correct || 0, safeTotalQ).grade;
+    const scoreA = Number((((a.correct || 0) / safeTotalQ) * 10).toFixed(1));
+    const scoreB = Number((((b.correct || 0) / safeTotalQ) * 10).toFixed(1));
     if (scoreB !== scoreA) {
       return scoreB - scoreA;
     }
@@ -230,49 +208,6 @@ export const GrandFinaleScreen: React.FC<Props> = ({
         <p style={{ fontSize: '14px', color: '#cbd5e1', margin: 0, fontWeight: 700 }}>
           Phòng thi: <b style={{ color: '#38bdf8' }}>{activeRoomId}</b> • Thí sinh: <b style={{ color: '#4ade80' }}>{allPlayers.length} Học sinh</b> • Xếp hạng theo <b style={{ color: '#fde047' }}>Tổng Điểm Thi Đấu (-1000đ/sai)</b> & <b style={{ color: '#6ee7b7' }}>Số Câu Đúng Ghi Sổ Điểm Giáo Viên</b>
         </p>
-      </div>
-
-      {/* 🛡️ Báo cáo chống AI ngoài — tổng kết lần rời màn hình thi của cả lớp */}
-      <div style={{
-        maxWidth: '1240px',
-        width: '100%',
-        marginBottom: '18px',
-        background: 'rgba(15, 23, 42, 0.88)',
-        border: '1.5px solid rgba(239, 68, 68, 0.55)',
-        borderRadius: '18px',
-        padding: '14px 18px',
-        boxSizing: 'border-box'
-      }}>
-        <div style={{ fontSize: '16px', fontWeight: 900, color: '#fca5a5', marginBottom: '6px' }}>
-          🛡️ Báo cáo chống AI ngoài
-          {awayTotalCount > 0 && (
-            <span style={{ color: '#e2e8f0', fontWeight: 700, fontSize: '13px' }}>
-              {' '}— Tổng {awayTotalCount} lượt rời màn hình • {awayReportPlayers.length} học sinh vi phạm
-            </span>
-          )}
-        </div>
-        {awayReportPlayers.length === 0 ? (
-          <div style={{ fontSize: '13px', color: '#94a3b8', fontWeight: 600 }}>
-            Không ghi nhận vi phạm nào trong trận này 🎉
-          </div>
-        ) : (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '5px' }}>
-            {awayReportPlayers.map(p => {
-              const by = p.awayBySource || {};
-              const parts = (['APP', 'FS', 'SPLIT', 'FOCUS'] as const)
-                .filter(k => (by[k] || 0) > 0)
-                .map(k => `${awaySourceLabel(k)} ×${by[k]}`)
-                .join(' • ');
-              return (
-                <div key={p.id} style={{ fontSize: '13.5px', color: '#e2e8f0', fontWeight: 600 }}>
-                  🚪 <b style={{ color: '#ffffff' }}>{p.label}</b>
-                  <span style={{ color: '#fca5a5', fontWeight: 800 }}> — {p.awayViolations} lần</span>
-                  {parts && <span style={{ color: '#94a3b8' }}> ({parts})</span>}
-                </div>
-              );
-            })}
-          </div>
-        )}
       </div>
 
       {/* 3 Khối Vinh Danh Đặc Biệt: Quán Quân Rung Chuông Vàng • Quán Quân Diệt Boss • Đội Vô Địch Kéo Co */}
@@ -426,10 +361,10 @@ export const GrandFinaleScreen: React.FC<Props> = ({
             <div style={{ flex: 1, display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
               <div style={{ fontSize: '26px', marginBottom: '2px' }}>🥈</div>
               <div style={{ fontSize: '15px', fontWeight: 900, color: '#e2e8f0', textAlign: 'center' }}>
-                {levelFromXp(dispXp(top2)).icon} {top2.label}
+                {top2.label}
               </div>
               <div style={{ fontSize: '12px', color: '#94a3b8', marginBottom: '6px', fontWeight: 800 }}>
-                {top2.fastScore || 0} điểm • {top2.correct || 0} đúng • <span style={{ color: levelFromXp(dispXp(top2)).color, fontWeight: 900, textShadow: levelFromXp(dispXp(top2)).glow ? '0 0 8px rgba(251, 191, 36, 0.9)' : undefined }}>{levelFromXp(dispXp(top2)).name}</span> ({dispXp(top2)} XP)
+                {top2.fastScore || 0} điểm • {top2.correct || 0} đúng
               </div>
               <div style={{
                 width: '100%',
@@ -455,10 +390,10 @@ export const GrandFinaleScreen: React.FC<Props> = ({
               👑
             </div>
             <div style={{ fontSize: '18px', fontWeight: 900, color: '#fde047', textAlign: 'center' }}>
-              {levelFromXp(dispXp(top1)).icon} {top1.label}
+              {top1.label}
             </div>
             <div style={{ fontSize: '13px', color: '#4ade80', marginBottom: '6px', fontWeight: 900 }}>
-              {top1.fastScore || 0} điểm • {top1.correct || 0} câu đúng • <span style={{ color: levelFromXp(dispXp(top1)).color, fontWeight: 900, textShadow: levelFromXp(dispXp(top1)).glow ? '0 0 8px rgba(251, 191, 36, 0.9)' : undefined }}>{levelFromXp(dispXp(top1)).name}</span> ({dispXp(top1)} XP)
+              {top1.fastScore || 0} điểm • {top1.correct || 0} câu đúng
             </div>
             <div style={{
               width: '100%',
@@ -483,10 +418,10 @@ export const GrandFinaleScreen: React.FC<Props> = ({
             <div style={{ flex: 1, display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
               <div style={{ fontSize: '26px', marginBottom: '2px' }}>🥉</div>
               <div style={{ fontSize: '15px', fontWeight: 900, color: '#fdba74', textAlign: 'center' }}>
-                {levelFromXp(dispXp(top3)).icon} {top3.label}
+                {top3.label}
               </div>
               <div style={{ fontSize: '12px', color: '#94a3b8', marginBottom: '6px', fontWeight: 800 }}>
-                {top3.fastScore || 0} điểm • {top3.correct || 0} đúng • <span style={{ color: levelFromXp(dispXp(top3)).color, fontWeight: 900, textShadow: levelFromXp(dispXp(top3)).glow ? '0 0 8px rgba(251, 191, 36, 0.9)' : undefined }}>{levelFromXp(dispXp(top3)).name}</span> ({dispXp(top3)} XP)
+                {top3.fastScore || 0} điểm • {top3.correct || 0} đúng
               </div>
               <div style={{
                 width: '100%',
@@ -621,7 +556,7 @@ export const GrandFinaleScreen: React.FC<Props> = ({
                   🎮 BẢNG 1: BXH TRÒ CHƠI (GIỮ NGUYÊN CẤU TRÚC ĐIỂM SỐ)
                 </h3>
                 <div style={{ fontSize: '11.5px', color: '#cbd5e1', fontWeight: 700, marginTop: '2px' }}>
-                  Tính theo tốc độ, combo chuỗi, cược bản lĩnh • Chọn sai <b style={{ color: '#f87171' }}>trừ -1000đ</b> (câu sai đầu tiên ở An Toàn được lá chắn che điểm 1 lần/trận; Rung Chuông Vàng sai còn mất 1 mạng)
+                  Tính theo tốc độ, combo chuỗi, cược bản lĩnh • Đua tốc độ & Diệt Boss chọn sai <b style={{ color: '#f87171' }}>trừ -1000đ</b>
                 </div>
               </div>
               <span style={{
@@ -673,11 +608,7 @@ export const GrandFinaleScreen: React.FC<Props> = ({
                             {rank === 1 ? '🥇 Hạng 1' : rank === 2 ? '🥈 Hạng 2' : rank === 3 ? '🥉 Hạng 3' : `#${rank}`}
                           </td>
                           <td style={{ padding: '9px 10px', fontWeight: 900, color: rankNameColor(rank), fontSize: '14.5px' }}>
-                            <span style={{ marginRight: '6px' }}>{levelFromXp(dispXp(player)).icon}</span>
                             {player.label}
-                            <span style={{ fontSize: '11px', color: '#94a3b8', fontWeight: 700, marginLeft: '6px' }}>
-                              <span style={{ color: levelFromXp(dispXp(player)).color, fontWeight: 900, textShadow: levelFromXp(dispXp(player)).glow ? '0 0 8px rgba(251, 191, 36, 0.9)' : undefined }}>{levelFromXp(dispXp(player)).name}</span> • {dispXp(player)} XP
-                            </span>
                           </td>
                           <td style={{ padding: '9px 10px', textAlign: 'center', fontWeight: 800, fontSize: '12.5px' }}>
                             <span style={{ color: '#4ade80' }}>✅ {player.correct || 0}</span>
@@ -792,11 +723,7 @@ export const GrandFinaleScreen: React.FC<Props> = ({
                             {rankByCorrect === 1 ? '🥇 Hạng 1' : rankByCorrect === 2 ? '🥈 Hạng 2' : rankByCorrect === 3 ? '🥉 Hạng 3' : `#${rankByCorrect}`}
                           </td>
                           <td style={{ padding: '9px 10px', fontWeight: 900, color: rankNameColor(rankByCorrect), fontSize: '14.5px' }}>
-                            <span style={{ marginRight: '6px' }}>{levelFromXp(dispXp(player)).icon}</span>
                             {player.label}
-                            <span style={{ fontSize: '11px', color: '#94a3b8', fontWeight: 700, marginLeft: '6px' }}>
-                              <span style={{ color: levelFromXp(dispXp(player)).color, fontWeight: 900, textShadow: levelFromXp(dispXp(player)).glow ? '0 0 8px rgba(251, 191, 36, 0.9)' : undefined }}>{levelFromXp(dispXp(player)).name}</span> • {dispXp(player)} XP
-                            </span>
                           </td>
                           <td style={{ padding: '9px 10px', textAlign: 'center', fontWeight: 900, color: '#4ade80', fontSize: '15px' }}>
                             ✅ {player.correct || 0}/{safeTotalQ} câu
@@ -876,7 +803,7 @@ export const GrandFinaleScreen: React.FC<Props> = ({
         </button>
 
         <button
-          onClick={() => exportHonorCertificateHTML(matchState, activeRoomId, safeTotalQ)}
+          onClick={() => exportHonorCertificateHTML(matchState, activeRoomId)}
           style={{
             padding: '11px 18px',
             borderRadius: '12px',

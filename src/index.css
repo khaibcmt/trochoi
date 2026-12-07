@@ -283,83 +283,6 @@ body, html {
   transform: translateY(-1px);
 }
 
-/* Hàng nút soạn đề (💾 Lưu Đề Này / 🔀 Xáo Đề Theo Phần / 📤 Tải Đề Lên /
-   ➕ Thêm Đề Mới): cả hàng CÙNG CHIỀU CAO 40px, đệm ngang thống nhất, chữ
-   căn giữa — không nút nào cao/thấp hơn nút nào. */
-.kc-row-btn {
-  height: 40px !important;
-  min-height: 40px;
-  padding: 0 16px !important;
-  display: inline-flex !important;
-  align-items: center;
-  justify-content: center;
-  box-sizing: border-box;
-  line-height: 1.1;
-  white-space: nowrap;
-}
-
-/* Khung ⚙️ Cấu Hình Thông Số: đúng 2 hàng trên máy tính — mỗi hàng là MỘT
-   flex row NOWRAP (tổng bề rộng các mục đã được đo vừa khung ~1113px ở
-   viewport 1280/1366); màn hẹp (điện thoại) mới cho wrap tự nhiên. */
-.kc-settings-row {
-  display: flex;
-  flex-wrap: nowrap;
-  gap: 10px;
-  align-items: stretch;
-  width: 100%;
-}
-@media (max-width: 1000px) {
-  .kc-settings-row {
-    flex-wrap: wrap;
-  }
-}
-
-/* 2 nút bản quyền giữ hiệu ứng gây chú ý nhưng theo TÔNG RIÊNG từng nút
-   (không còn gradient cầu vồng chung làm 2 nút trông giống nhau):
-   💾 Lưu Đề Này = gradient ĐỎ/HỒNG chạy + pulse đỏ; ➕ Thêm Đề Mới =
-   gradient XANH LÁ chạy + pulse xanh lá. Chữ trắng đậm + bóng chữ. */
-@keyframes kcCtaFlow {
-  0% { background-position: 0% 50%; }
-  50% { background-position: 100% 50%; }
-  100% { background-position: 0% 50%; }
-}
-@keyframes kcCtaPulseRed {
-  0%, 100% { box-shadow: 0 2px 10px rgba(225, 29, 72, 0.45), 0 0 0 0 rgba(244, 63, 94, 0.45); }
-  50% { box-shadow: 0 4px 18px rgba(190, 18, 60, 0.6), 0 0 0 5px rgba(244, 63, 94, 0); }
-}
-@keyframes kcCtaPulseGreen {
-  0%, 100% { box-shadow: 0 2px 10px rgba(22, 163, 74, 0.45), 0 0 0 0 rgba(34, 197, 94, 0.45); }
-  50% { box-shadow: 0 4px 18px rgba(5, 150, 105, 0.6), 0 0 0 5px rgba(34, 197, 94, 0); }
-}
-.kc-cta-save {
-  background: linear-gradient(120deg, #e11d48, #db2777, #f43f5e, #be123c, #e11d48) !important;
-  background-size: 300% 300% !important;
-  animation: kcCtaFlow 3.2s ease infinite, kcCtaPulseRed 1.8s ease-in-out infinite;
-  color: #ffffff !important;
-  border: 2px solid rgba(255, 255, 255, 0.9) !important;
-  border-bottom: 2px solid rgba(255, 255, 255, 0.9) !important;
-  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.45);
-}
-.kc-cta-save:hover {
-  background: linear-gradient(120deg, #e11d48, #db2777, #f43f5e, #be123c, #e11d48) !important;
-  background-size: 300% 300% !important;
-  filter: brightness(1.15);
-}
-.kc-cta-add {
-  background: linear-gradient(120deg, #16a34a, #22c55e, #059669, #84cc16, #16a34a) !important;
-  background-size: 300% 300% !important;
-  animation: kcCtaFlow 3.2s ease infinite, kcCtaPulseGreen 1.8s ease-in-out infinite;
-  color: #ffffff !important;
-  border: 2px solid rgba(255, 255, 255, 0.9) !important;
-  border-bottom: 2px solid rgba(255, 255, 255, 0.9) !important;
-  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.45);
-}
-.kc-cta-add:hover {
-  background: linear-gradient(120deg, #16a34a, #22c55e, #059669, #84cc16, #16a34a) !important;
-  background-size: 300% 300% !important;
-  filter: brightness(1.15);
-}
-
 #editor {
   min-height: 135px;
   max-height: 190px;
@@ -422,20 +345,6 @@ body, html {
 .gm-card:hover {
   transform: translateY(-4px);
   box-shadow: 0 14px 26px rgba(0, 0, 0, 0.12), inset 0 2px 2px #ffffff;
-}
-/* 🛡️ Chống AI ngoài (18/11/2026): vùng câu hỏi/đáp án phía HS không cho
-   chọn chữ / gọi menu ngữ cảnh (biện pháp phụ trợ — kèm onContextMenu ở
-   StudentMobileView). Ô nhập đáp án Phần 3 phải gõ được nên được miễn trừ. */
-.kc3d-no-select {
-  user-select: none;
-  -webkit-user-select: none;
-  -webkit-touch-callout: none;
-}
-.kc3d-no-select input,
-.kc3d-no-select textarea {
-  user-select: text;
-  -webkit-user-select: text;
-  -webkit-touch-callout: default;
 }
 .gm-card:active {
   transform: translateY(2px);
@@ -1109,7 +1018,7 @@ body, html {
 }
 .flb-row {
   display: grid;
-  grid-template-columns: 28px 52px 1fr auto;
+  grid-template-columns: 28px 1fr auto;
   align-items: center;
   gap: 6px;
   padding: 4px 8px;
@@ -1119,11 +1028,6 @@ body, html {
   font-size: 12px;
   font-weight: 800;
 }
-/* Hệ CẤP ĐỘ: cột cấp riêng bề rộng cố định — icon + TÊN CẤP CÓ MÀU theo cấp
-   (thầy chốt 17/11/2026), không bị tên học sinh dài chèn ép */
-.flb-level { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 1px; line-height: 1; }
-.flb-level-icon { font-size: 15px; line-height: 1.1; }
-.flb-level-name { font-size: 8.5px; font-weight: 800; text-align: center; line-height: 1.15; white-space: nowrap; }
 .flb-row.rank-1 {
   background: linear-gradient(90deg, rgba(234, 179, 8, 0.35), rgba(30, 41, 59, 0.9));
   border-color: #fde047;
@@ -1139,21 +1043,12 @@ body, html {
 }
 .flb-rank { font-weight: 900; text-align: center; font-size: 13.5px; }
 .flb-name { font-size: 13.5px; font-weight: 900; color: #f8fafc; white-space: normal; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; line-height: 1.2; word-break: break-word; min-width: 0; }
-.flb-row.rank-1 .flb-name { font-size: 15px; color: #ff2d2d; }
-.flb-row.rank-2 .flb-name { font-size: 14px; color: #ff4545; }
-.flb-row.rank-3 .flb-name { font-size: 13.5px; color: #ff6b6b; }
+.flb-row.rank-1 .flb-name { font-size: 15px; color: #fef08a; }
+.flb-row.rank-2 .flb-name { font-size: 14px; color: #ffffff; }
+.flb-row.rank-3 .flb-name { font-size: 13.5px; color: #fdba74; }
 .flb-row.rank-4 .flb-name, .flb-row.rank-5 .flb-name, .flb-row.rank-6 .flb-name { color: #2dd4bf; }
 .flb-row.rank-7 .flb-name, .flb-row.rank-8 .flb-name, .flb-row.rank-9 .flb-name, .flb-row.rank-10 .flb-name { color: #c084fc; }
 .flb-pts { font-weight: 900; color: #38bdf8; font-size: 11.5px; white-space: nowrap; }
-/* Tab THEO ĐIỂM SỐ (thầy chốt 20:52 17/11/2026): hàng theo đúng khung tab Số Câu
-   Đúng (huy hiệu + cột cấp + tên + điểm) nhưng số liệu chính là ĐIỂM TRÒ CHƠI.
-   TÊN HS HIỆN ĐẦY ĐỦ: bỏ -webkit-line-clamp của .flb-name, cho xuống dòng tự do
-   như modal Top 10; ô điểm xếp chồng 2 dòng (điểm chính to + dòng phụ nhỏ) để
-   nhường bề rộng cho tên trong panel 285px. Tab Số Câu Đúng giữ nguyên 100%. */
-.flb-row-score .flb-name { display: block; overflow: visible; -webkit-line-clamp: unset; }
-.flb-pts-stack { display: flex; flex-direction: column; align-items: flex-end; justify-content: center; gap: 1px; line-height: 1.15; }
-.flb-pts-main { font-size: 13.5px; font-weight: 900; color: #38bdf8; white-space: nowrap; }
-.flb-pts-sub { font-size: 10px; font-weight: 800; color: #94a3b8; white-space: nowrap; }
 
 /* Modals */
 #round-modal, #victory-modal {
@@ -1290,8 +1185,8 @@ body, html {
 }
 
 .opt-color-0 { background: linear-gradient(135deg, #e11d48, #be123c); border-color: #fda4af; }
-.opt-color-1 { background: linear-gradient(135deg, #d97706, #b45309); border-color: #fde047; }
-.opt-color-2 { background: linear-gradient(135deg, #0284c7, #0369a1); border-color: #7dd3fc; }
+.opt-color-1 { background: linear-gradient(135deg, #0284c7, #0369a1); border-color: #7dd3fc; }
+.opt-color-2 { background: linear-gradient(135deg, #d97706, #b45309); border-color: #fde047; }
 .opt-color-3 { background: linear-gradient(135deg, #7c3aed, #5b21b6); border-color: #c4b5fd; }
 
 #host-question-board.review-active .hq-opt-item:not(.correct-reveal) {

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useMemo } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   MatchState,
   GamePlayType,
@@ -17,73 +17,21 @@ import {
   shuffleQuestionOrder,
   calculateFastestPoints,
   getConvertedGradeByRank,
-  cleanQuestionTitleText,
-  buildDefaultSubjects,
-  DEFAULT_SEED_VERSION
+  cleanQuestionTitleText
 } from './data/defaultSubjects';
 import { AudioFX } from './services/audio';
 import { CloudNetwork } from './services/network';
-import {
-  getOrCreateRoomKey,
-  getStoredRoomKey,
-  verifyViolationReportSync
-} from './utils/commandSign';
-import { planAwayMark } from './utils/antiAiGuard';
+import { getOrCreateRoomKey } from './utils/commandSign';
 import {
   answerKeyFor,
   buildResyncStateMessage,
   findPlayerByIdentity,
   isHostReceptionOutage,
-  materializePlayerFromScoringMessage,
   mergePlayerRecord,
   presenceTimingForRoomSize,
   sweepPlayerPresence
 } from './utils/presence';
 import { questionDurationFor } from './utils/questionTiming';
-import {
-  flushMatchXp,
-  planMatchXpFlush
-} from './utils/studentLevel';
-import { applyPointsPenalty, computeWrongPenalty } from './utils/wagerPenalty';
-import { defaultFetch, getMachineId } from './utils/license';
-import {
-  EMPTY_SNAPSHOT,
-  applyDefaultSeedRefresh,
-  buildBootMergedSnapshot,
-  createIndexedDbBackend,
-  fetchCloudDecks,
-  mergeBackupIntoCurrent,
-  mergeDeckSnapshots,
-  persistSnapshotDiff,
-  pruneDeadDecks,
-  pushDeckDiffToCloud,
-  readLegacySubjectsSnapshot,
-  resolveVisibleDecks,
-  snapshotFromSubjects,
-  visibleUpdatedAtMap,
-  attemptSubjectsMirror,
-  type DeckRecord,
-  type DeckSnapshot,
-  type DeckStorageBackend
-} from './utils/deckStore';
-import {
-  createPresencePatchQueue,
-  applyPresencePatches,
-  PRESENCE_FLUSH_INTERVAL_MS,
-  type PresencePatchQueue
-} from './utils/presenceFlush';
-import {
-  createIndexedDbImageBackend,
-  extractImagesFromDB,
-  getCachedImage,
-  loadImageCacheFromBackend,
-  normalizeSnapshotImages,
-  pushImagesToCloud,
-  resolveImagesInDB,
-  resolveImagesInHtml,
-  storeExtractedImages,
-  type ImageStorageBackend
-} from './utils/imageStore';
 import { TopAuthorBanner } from './components/TopAuthorBanner';
 import { TeacherSetupView } from './components/TeacherSetupView';
 import { HostArenaView } from './components/HostArenaView';
@@ -93,29 +41,8 @@ import { NationalJuryDossierModal } from './components/NationalJuryDossierModal'
 import { CloudSyncModal } from './components/CloudSyncModal';
 import { BuyMeCoffeeModal } from './components/BuyMeCoffeeModal';
 import { CloudBackupData } from './types';
-import { getStoredSyncProfile, saveBackupToCloud, prepareBackupPayload, calculateBackupStats } from './services/cloudSync';
+import { getStoredSyncProfile, saveBackupToCloud, prepareBackupPayload } from './services/cloudSync';
 import { exportColorfulPresentationHTML, printEvidenceColorfulPDF } from './utils/exportEvidence';
-
-/**
- * Các loại tin DO HỌC SINH gửi lên — mọi tin thuộc nhóm này đều là bằng chứng HS
- * đang sống: host phải ghi nhận lastSeen và gỡ cờ "mất kết nối" ngay khi xử lý,
- * không phân biệt tin đó là ping hay đáp án (sửa sự cố 17/11/2026: đáp án về đều
- * mà cờ offline vẫn chốt vì chỉ riêng đường ping mới gỡ cờ). PLAYER_OFFLINE cố ý
- * KHÔNG có ở đây (đó là tin báo chết, xử lý riêng); các tin phía host gửi xuống
- * (ENTER_CONFIRMED, RESYNC_STATE, PLAYER_LIVES_SYNC…) cũng không có — tránh host
- * tự nghe tiếng vọng của chính mình rồi đánh dấu HS còn sống oan.
- */
-const STUDENT_SIGN_OF_LIFE_TYPES: ReadonlySet<string> = new Set([
-  'PLAYER_PING',
-  'PULL_CORRECT',
-  'FREEZE_WRONG',
-  'MYSTERY_CHEST_CLAIMED',
-  'PLAYER_READY_ROPE',
-  'AUTO_ENTER_ARENA',
-  'PLAYER_FINISH_QUIZ',
-  'PLAYER_UPDATE_NAME',
-  'RESYNC_REQUEST'
-]);
 
 export const App: React.FC = () => {
   // Query & Hash parameters check (Hỗ trợ cả ?r=12345 và #r=12345 khi quét QR hoặc mở qua Zalo/iFrame)
@@ -194,156 +121,6 @@ export const App: React.FC = () => {
     }
   }, [view, isDirectStudent]);
 
-  // Áp một snapshot kho đề ĐÃ HỢP NHẤT vào app: cập nhật ref + state + ghi
-  // bền xuống IndexedDB (+ đẩy phần chênh lên Firebase theo mã máy khi cần).
-  // Đường này KHÔNG đi qua saveSubjects nên không kích hoạt lại vòng đồng bộ
-  // mây MQTT — tránh vòng lặp khi tự chữa sau sao lưu/nạp bản sao lưu.
-  const applyMergedDeckSnapshot = async (
-    mergedIn: DeckSnapshot,
-    opts?: { pushCloud?: boolean }
-  ): Promise<{ persistError?: string }> => {
-    // Chuẩn hoá: bộ đề có tombstone xoá TƯỜNG MINH thắng nó thì loại hẳn
-    // khỏi danh sách sống (chỉ giữ tombstone) — một bản mây cũ không bao
-    // giờ hồi sinh được bộ đề giáo viên đã xoá. 🔥 HOTFIX 18/11: dùng luật
-    // isDeckAlive qua pruneDeadDecks — bộ lọc cũ chép tay ở đây dùng
-    // `updatedAt > (tombstone || 0)` nên bộ đề legacy dấu 0 bị loại oan
-    // toàn bộ (sự cố kho hiện 0 môn • 0 câu sáng 18/11).
-    const pruned: DeckSnapshot = pruneDeadDecks(mergedIn);
-    // 🖼️ TÁCH HÌNH (18/11/2026): di trú tại chỗ SAU prune (bộ đã xoá tường
-    // minh không hồi sinh vì di trú) — ảnh data: còn sót trong các bộ đề
-    // được đưa vào kho hình riêng, bản ghi đề chỉ còn tham chiếu
-    // imgref:<hash>; đồng thời bảo đảm mọi tham chiếu của bản chụp đều tra
-    // cứu được trong bộ đệm (nạp từ kho hình máy / mây theo mã máy). Di trú
-    // lỗi (kho hình ghi không được...) thì LÙI về bản chụp chưa tách — dạng
-    // data: vẫn hiển thị/phát đề đúng như trước, lần boot/lưu sau thử lại.
-    let merged: DeckSnapshot = pruned;
-    try {
-      merged = await normalizeSnapshotImages(pruned, {
-        backend: getImageBackend(),
-        fetchFn: defaultFetch,
-        machineId: getMachineId(localStorage)
-      });
-    } catch {
-      merged = pruned;
-    }
-    const prev = deckSnapshotRef.current;
-    deckSnapshotRef.current = merged;
-    setSubjectsDB({ ...resolveVisibleDecks(merged) });
-    let persistError: string | undefined;
-    try {
-      await persistSnapshotDiff(getDeckBackend(), prev, merged);
-    } catch (e: any) {
-      persistError = e?.message || 'Không ghi được xuống kho lưu trữ của trình duyệt.';
-    }
-    if (opts?.pushCloud && !persistError) {
-      try {
-        await pushDeckDiffToCloud(defaultFetch, getMachineId(localStorage), prev, merged);
-      } catch {
-        // Mây phụ trợ lỗi không làm hỏng bản máy; lần lưu sau sẽ đẩy bù.
-      }
-    }
-    return { persistError };
-  };
-
-  // 💾 BOOT KHO ĐỀ BỀN: hợp nhất UNION mọi nguồn đang có — IndexedDB +
-  // kho legacy localStorage + state khởi tạo + bản sao Firebase theo mã
-  // máy (kc3d_decks/<mã máy>) → áp vào app.
-  //
-  // 🔥 HOTFIX 18/11/2026 (sự cố kho hiện 0 môn • 0 câu sau nâng cấp 09:26):
-  // bản cũ chỉ di trú KHI IndexedDB trống và lấy nguồn từ subjectsDBRef,
-  // cộng thêm luật sống/chết cũ (updatedAt 0 bị coi như đã xoá) làm bản
-  // chụp di trú bị lọc sạch, rồi bị ghi đè xuống cả IndexedDB lẫn mây.
-  // LUẬT AN TOÀN TUYỆT ĐỐI từ nay: kho legacy trong localStorage LUÔN là
-  // một nguồn hợp nhất ở MỌI lần boot, đọc THẲNG từ khoá localStorage
-  // (không qua ref/state) — không đường code nào được để trạng thái
-  // rỗng/ít hơn ghi đè hay làm mất dữ liệu legacy.
-  useEffect(() => {
-    if (isDirectStudent) return;
-    let cancelled = false;
-    // Xin trình duyệt GIỮ BỀN dữ liệu của trang (không tự dọn kho khi máy
-    // đầy bộ nhớ) — kho đề của giáo viên cần sống bền nhiều năm trên máy.
-    try {
-      const st: any = (navigator as any).storage;
-      if (st && typeof st.persist === 'function') {
-        st.persist().catch(() => {});
-      }
-    } catch {}
-    (async () => {
-      const backend = getDeckBackend();
-      // 🖼️ Nạp bộ đệm KHO HÌNH từ IndexedDB trước khi hợp nhất kho đề —
-      // mọi đường resolve tham chiếu imgref:<hash> (hiển thị, phát đề,
-      // xuất file) tra cứu đồng bộ ở bộ đệm này.
-      try {
-        await loadImageCacheFromBackend(getImageBackend());
-      } catch {}
-      try {
-        const idbSnap = await backend.loadAll();
-        const legacySnap = readLegacySubjectsSnapshot(localStorage);
-        const initialSnap = snapshotFromSubjects(subjectsDBRef.current, {});
-        let cloud: DeckSnapshot | null = null;
-        try {
-          cloud = await fetchCloudDecks(defaultFetch, getMachineId(localStorage));
-        } catch {
-          cloud = null;
-        }
-        if (cancelled) return;
-        const unionMerged = buildBootMergedSnapshot({
-          idb: idbSnap,
-          legacy: legacySnap,
-          initial: initialSnap,
-          cloud
-        });
-        // 🌱 CHUẨN HOÁ BỘ MẶC ĐỊNH THEO PHIÊN BẢN SEED (18/11/2026): bản
-        // đang lưu của chính 12 môn mặc định + Tổng Hợp mà cũ hơn
-        // DEFAULT_SEED_VERSION (nội dung méo qua nhiều lần nâng cấp) được
-        // thay bằng bản chuẩn trong mã nguồn; bộ giáo viên tự tạo và bộ
-        // mặc định đã xoá tường minh (tombstone) tuyệt đối không bị đụng.
-        const merged = applyDefaultSeedRefresh(
-          unionMerged,
-          buildDefaultSubjects(),
-          DEFAULT_SEED_VERSION,
-          Date.now()
-        );
-        // Ghi thẳng phần chênh vào IndexedDB theo THỰC TẾ đang có trong
-        // IndexedDB (không dựa vào diff so với ref trong bộ nhớ) để bản
-        // hợp nhất — gồm cả đề legacy vừa cứu — nằm bền trong kho chính
-        // ngay từ lần boot này. Lỗi ghi ở đây không nuốt: lần ghi trong
-        // applyMergedDeckSnapshot ngay sau sẽ thử lại và báo rõ nếu vẫn lỗi.
-        try {
-          await persistSnapshotDiff(backend, idbSnap, merged);
-        } catch {}
-        const res = await applyMergedDeckSnapshot(merged, { pushCloud: true });
-        if (cancelled) return;
-        if (res.persistError) {
-          setDeckSaveNotice({
-            kind: 'error',
-            text: `❌ Không ghi được kho đề xuống bộ nhớ trình duyệt: ${res.persistError} Thầy/Cô kiểm tra dung lượng máy rồi tải lại trang.`
-          });
-        } else {
-          const before = Object.keys(resolveVisibleDecks(idbSnap)).length;
-          const after = Object.keys(resolveVisibleDecks(merged)).length;
-          if (after > before) {
-            setDeckSaveNotice({
-              kind: 'success',
-              text: `☁️ Đã khôi phục & hợp nhất kho đề (bản máy + kho cũ + bản sao mây) — kho hiện có ${after} bộ đề, không bộ nào bị mất.`
-            });
-          }
-        }
-      } catch (e: any) {
-        if (!cancelled) {
-          setDeckSaveNotice({
-            kind: 'warning',
-            text: `⚠️ Chưa nạp được kho đề bền (IndexedDB): ${e?.message || 'lỗi không rõ'}. App vẫn chạy với dữ liệu hiện có — Thầy/Cô tải lại trang để thử lại.`
-          });
-        }
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
   // Initial student params from URL
   const studentRoomParam = urlParams.get('r') || urlParams.get('room') || '12345';
   const studentTeamParam = (urlParams.get('t') === 'B' || urlParams.get('team') === 'BLUE') ? 'BLUE' : 'RED';
@@ -358,34 +135,6 @@ export const App: React.FC = () => {
 
   // Teacher & Host state
   const [subjectsDB, setSubjectsDB] = useState<Record<string, SubjectData>>(() => getInitialSubjects());
-  const subjectsDBRef = useRef(subjectsDB);
-  useEffect(() => {
-    subjectsDBRef.current = subjectsDB;
-  }, [subjectsDB]);
-  // 💾 KHO ĐỀ BỀN (18/11/2026): IndexedDB là kho chính; snapshot trong bộ nhớ
-  // là nguồn sự thật cho hợp nhất union (kèm dấu thời gian sửa từng bộ đề +
-  // tombstone xoá). Khởi tạo ngay từ DB hiện tại để lần lưu đầu tiên — kể cả
-  // khi boot chưa chạy xong — vẫn ghi đúng.
-  const deckBackendRef = useRef<DeckStorageBackend | null>(null);
-  const getDeckBackend = (): DeckStorageBackend => {
-    if (!deckBackendRef.current) deckBackendRef.current = createIndexedDbBackend();
-    return deckBackendRef.current;
-  };
-  // 🖼️ KHO HÌNH TÁCH RIÊNG (18/11/2026): IndexedDB riêng kc3d_img_store —
-  // mỗi ảnh duy nhất chỉ lưu 1 bản theo hash nội dung; kho đề chỉ giữ tham
-  // chiếu imgref:<hash> (xem utils/imageStore.ts).
-  const imageBackendRef = useRef<ImageStorageBackend | null>(null);
-  const getImageBackend = (): ImageStorageBackend => {
-    if (!imageBackendRef.current) imageBackendRef.current = createIndexedDbImageBackend();
-    return imageBackendRef.current;
-  };
-  const deckSnapshotRef = useRef<DeckSnapshot>(snapshotFromSubjects(subjectsDB, {}));
-  // Thông báo trạng thái lưu kho đề (hiện ở khu Cài Đặt giáo viên) — MỌI lỗi
-  // ghi lưu trữ đều hiện ra đây, tuyệt đối không nuốt im lặng như trước.
-  const [deckSaveNotice, setDeckSaveNotice] = useState<{
-    kind: 'success' | 'warning' | 'error' | 'info';
-    text: string;
-  } | null>(null);
   const [currentSubjectKey, setCurrentSubjectKey] = useState<string>('BIO');
   const [gameType, setGameType] = useState<GamePlayType>(() => {
     if (urlParams.get('gm')) return studentGmParam;
@@ -428,9 +177,7 @@ export const App: React.FC = () => {
     questionDurationSec: 30,
     questionDurationTfSec: 60,
     questionDurationSaSec: 60,
-    bossMaxHP: 10000,
-    // 🛡️ Chống AI ngoài: bắt buộc toàn màn hình mặc định BẬT (luật xử lý là luật cứng).
-    antiAiRequireFullscreen: true
+    bossMaxHP: 1000
   });
 
   // Google Gemini API Key Modal & National Contest Dossier Modal
@@ -449,113 +196,22 @@ export const App: React.FC = () => {
     setShowCloudSyncModal(true);
   };
 
-  // 🔥 HOTFIX 18/11 (bổ sung): ghi chú lặng về sao lưu TỰ ĐỘNG của hệ đồng
-  // bộ CŨ (MQTT) — CHỈ hiện bên trong modal Đồng bộ (đúng tab của nó),
-  // TUYỆT ĐỐI không leo lên banner đầu trang / alert lưu nữa. Lý do: bản
-  // sao lưu CHÍNH của app là kc3d_decks theo mã máy (trong saveSubjects);
-  // sáng 18/11 đường chính đã đẩy thành công mà banner vàng vẫn treo lỗi
-  // của hệ cũ ("cả 2 kênh đều thất bại") làm thầy tưởng sao lưu hỏng.
-  const [legacyAutoSyncNote, setLegacyAutoSyncNote] = useState<string | null>(null);
-
   const triggerAutoCloudSync = (newDB: Record<string, SubjectData>, currentKey: string, activeQuiz?: QuizItem[]) => {
-    // 💾 Tự sao lưu mây của hệ đồng bộ cũ: vẫn tuân luật hợp nhất union
-    // (trong saveBackupToCloud) và thành công kèm hợp nhất thì TỰ CHỮA
-    // bản máy (bộ đề chỉ có trên mây quay về máy). Khác trước: chạy ở chế
-    // độ { auto: true } — phán lỗi CHỈ theo kênh MQTT (kênh "máy chủ"
-    // /api/sync/* là đường chết-by-design trên GitHub Pages tĩnh), và
-    // thất bại chỉ ghi chú lặng vào modal Đồng bộ, không banner.
     try {
       const prof = getStoredSyncProfile();
       if (prof.autoSyncEnabled && (prof.googleEmail || prof.passwordKey)) {
-        const payload = prepareBackupPayload(
-          newDB,
-          currentKey,
-          matchSettings,
-          activeQuiz,
-          visibleUpdatedAtMap(deckSnapshotRef.current)
-        );
-        saveBackupToCloud(prof, payload, { auto: true })
-          .then(async (res) => {
-            if (res.ok) {
-              setLegacyAutoSyncNote(null);
-              if (res.mergedBackup && res.mergedBackup.subjectsDB) {
-                const healed = snapshotFromSubjects(
-                  res.mergedBackup.subjectsDB,
-                  res.mergedBackup.deckUpdatedAt || {},
-                  deckSnapshotRef.current.tombstones
-                );
-                const before = Object.keys(resolveVisibleDecks(deckSnapshotRef.current)).length;
-                const after = Object.keys(resolveVisibleDecks(healed)).length;
-                if (after !== before || Object.keys(healed.decks).length !== Object.keys(deckSnapshotRef.current.decks).length) {
-                  await applyMergedDeckSnapshot(healed, { pushCloud: true });
-                }
-              }
-            } else {
-              setLegacyAutoSyncNote(
-                `⏳ Sao lưu tự động (hệ đồng bộ cũ) lần gần nhất chưa thành công: ${res.message} — Kho đề trên máy và bản sao chính theo mã máy (kc3d_decks) không bị ảnh hưởng; khi cần, Thầy/Cô bấm Sao lưu thủ công ở các tab trên.`
-              );
-            }
-          })
-          .catch((e: any) => {
-            setLegacyAutoSyncNote(
-              `⏳ Sao lưu tự động (hệ đồng bộ cũ) lần gần nhất gặp lỗi: ${e?.message || 'không rõ'} — Kho đề trên máy và bản sao chính theo mã máy (kc3d_decks) không bị ảnh hưởng.`
-            );
-          });
+        const payload = prepareBackupPayload(newDB, currentKey, matchSettings, activeQuiz);
+        saveBackupToCloud(prof, payload).catch(() => {});
       }
     } catch {}
   };
 
-  // 💾 GIA CỐ HỢP NHẤT UNION (18/11/2026): trước đây hàm này THAY THẾ TOÀN
-  // BỘ kho đề bằng bản nạp vào (setSubjectsDB(backup.subjectsDB)) — nạp một
-  // bản sao lưu/mây/file ở máy đích sẽ XOÁ im lặng mọi bộ đề chỉ có trên máy
-  // đích. Nay: hợp nhất theo từng bộ đề (bản mới hơn theo deckUpdatedAt
-  // thắng, bộ chỉ có ở máy này GIỮ NGUYÊN, bộ đã xoá tường minh không hồi
-  // sinh); nếu kết quả hợp nhất vẫn làm tổng số bộ/câu GIẢM (chỉ có thể do
-  // bản nạp chứa bản cũ hơn của cùng bộ đề) thì hỏi xác nhận rõ số liệu
-  // trước khi áp dụng.
-  const handleApplyBackup = async (backup: CloudBackupData) => {
-    const hasDecks = backup.subjectsDB && Object.keys(backup.subjectsDB).length > 0;
-    let mergedDB: Record<string, SubjectData> | null = null;
-    if (hasDecks) {
-      const beforeStats = calculateBackupStats(subjectsDBRef.current);
-      const m = mergeBackupIntoCurrent(deckSnapshotRef.current, backup);
-      const afterStats = calculateBackupStats(resolveVisibleDecks(m.merged));
-      if (
-        afterStats.totalSubjects < beforeStats.totalSubjects ||
-        afterStats.totalQuestions < beforeStats.totalQuestions
-      ) {
-        const proceed = window.confirm(
-          `⚠️ CẢNH BÁO HỢP NHẤT ĐỒNG BỘ\n\nÁp dụng bản này sẽ làm kho đề trên máy GIẢM đi:\n• Số bộ đề: ${beforeStats.totalSubjects} → ${afterStats.totalSubjects}\n• Số câu hỏi: ${beforeStats.totalQuestions} → ${afterStats.totalQuestions}\n\nNguyên nhân thường gặp: bản nạp vào là bản CŨ hơn của cùng bộ đề. Thầy/Cô có chắc chắn muốn áp dụng không?\n\n(Bấm Hủy = giữ nguyên kho đề hiện tại, không thay đổi gì.)`
-        );
-        if (!proceed) {
-          setDeckSaveNotice({
-            kind: 'info',
-            text: 'ℹ️ Đã hủy áp dụng bản sao lưu theo lựa chọn của Thầy/Cô — kho đề trên máy giữ nguyên.'
-          });
-          return;
-        }
-      }
-      const res = await applyMergedDeckSnapshot(m.merged, { pushCloud: true });
-      mergedDB = resolveVisibleDecks(m.merged);
-      if (res.persistError) {
-        setDeckSaveNotice({
-          kind: 'error',
-          text: `❌ Đã hợp nhất trên màn hình nhưng CHƯA ghi bền được xuống máy: ${res.persistError} Thầy/Cô kiểm tra dung lượng rồi tải lại trang.`
-        });
-      } else {
-        setDeckSaveNotice({
-          kind: 'success',
-          text: `📥 Đã hợp nhất bản sao lưu an toàn: +${m.added} bộ đề mới, ${m.updated} bộ được cập nhật bản mới hơn, giữ nguyên ${m.keptLocalOnly} bộ chỉ có trên máy này. Kho hiện có ${afterStats.totalSubjects} bộ • ${afterStats.totalQuestions} câu.`
-        });
-      }
-      // Bản gương localStorage cho đường đọc cũ = KÊNH PHỤ: đo trước khi
-      // ghi, quá ngân sách thì bỏ qua, lỗi ghi cũng lặng lẽ (luật chống
-      // chôn legacy nằm trong attemptSubjectsMirror). Kết quả hợp nhất
-      // thật nằm ở kho bền IndexedDB — chuyện của bản gương TUYỆT ĐỐI
-      // không lọt vào thông báo cho giáo viên (hotfix 18/11).
+  const handleApplyBackup = (backup: CloudBackupData) => {
+    if (backup.subjectsDB && Object.keys(backup.subjectsDB).length > 0) {
+      setSubjectsDB(backup.subjectsDB);
       try {
-        attemptSubjectsMirror(localStorage, mergedDB);
-      } catch {}
+        localStorage.setItem('thpt_mangthit_subjects_v10', JSON.stringify(backup.subjectsDB));
+      } catch (e) {}
     }
     if (backup.currentSubjectKey && backup.subjectsDB && backup.subjectsDB[backup.currentSubjectKey]) {
       setCurrentSubjectKey(backup.currentSubjectKey);
@@ -570,21 +226,12 @@ export const App: React.FC = () => {
       quizListRef.current = normalized;
       try {
         localStorage.setItem('custom_Active_Quiz_V31', JSON.stringify(normalized));
-      } catch (e: any) {
-        setDeckSaveNotice({
-          kind: 'warning',
-          text: `⚠️ Không ghi được danh sách câu đang chơi vào bộ nhớ đệm (${e?.message || 'hết quota'}) — tải lại trang có thể phải nạp lại đề đang chơi.`
-        });
-      }
+      } catch {}
       setTimeout(() => {
         broadcastHeartbeatRef.current(matchStateRef.current, normalized, activeRoomId);
       }, 50);
     } else if (backup.currentSubjectKey && backup.subjectsDB && backup.subjectsDB[backup.currentSubjectKey]) {
-      // Bản sao lưu chuẩn luôn TỰ CHỨA ẢNH (đường xuất đã resolve); resolve
-      // ở đây là lớp bảo hiểm cho file lạ còn sót tham chiếu imgref.
-      const parsed = parseHTMLToQuiz(
-        resolveImagesInHtml(backup.subjectsDB[backup.currentSubjectKey].html, getCachedImage).html
-      );
+      const parsed = parseHTMLToQuiz(backup.subjectsDB[backup.currentSubjectKey].html);
       if (parsed.length > 0) {
         const normalized = parsed.map((q, idx) => ({ ...q, qid: idx, rightCount: 0, wrongCount: 0 }));
         setQuizList(normalized);
@@ -601,11 +248,7 @@ export const App: React.FC = () => {
   const answeredQKeysRef = useRef<Set<string>>(new Set());
   // Đợt 5 (4B.3): chi tiết lựa chọn của từng đáp án đã ghi (khoá như answeredQKeys) để
   // host trả đúng lựa chọn trong RESYNC_STATE; khôi phục cùng snapshot với answeredQKeys.
-  const answeredDetailsRef = useRef<Map<string, { isCorrect: boolean; selectedOptionOriginalIdx?: number | null; tfAnswers?: Record<string, boolean>; shortAnswerInput?: string; awayLocked?: boolean; awaySource?: string }>>(new Map());
-  // 🛡️ CHỐNG AI NGOÀI (18/11/2026): khoá khử trùng báo cáo vi phạm đã ghi sổ
-  // (playerId|studentId|violationSeq|globalQIndex) — báo cáo phát lại qua
-  // MQTT không được đếm 2 lần. Đi cùng snapshot host như answeredQKeys.
-  const awayReportKeysRef = useRef<Set<string>>(new Set());
+  const answeredDetailsRef = useRef<Map<string, { isCorrect: boolean; selectedOptionOriginalIdx?: number | null; tfAnswers?: Record<string, boolean>; shortAnswerInput?: string }>>(new Map());
   // Đợt 5 (4B.2): lastSeen theo đồng hồ HOST cho từng bản ghi — PLAYER_PING chỉ cập nhật
   // ref này (không ghi state mỗi 5s để tránh re-render liên tục với 50+ HS); vòng quét
   // giữ chỗ 5s đọc ref này để bật/tắt cờ offline và giải phóng chỗ sau 5 phút.
@@ -616,15 +259,6 @@ export const App: React.FC = () => {
   const lastHostRxAtRef = useRef<number>(Date.now());
   const rxOutageRef = useRef<boolean>(false);
   const rxOutageSinceRef = useRef<number>(0);
-  // GOM CẬP NHẬT HIỆN DIỆN (cắt tải host, 17/11/2026): gỡ cờ "mất kết nối" từ
-  // prologue/ping/resync KHÔNG setMatchState riêng từng tin nữa — vá hiển thị
-  // vào hàng đợi này, xả tối đa 2 lần/giây hoặc xả ngay khi có tin gameplay.
-  // lastSeen THẬT vẫn ghi thẳng lastSeenByIdRef ngay khi tin tới (vòng quét
-  // không phụ thuộc nhịp xả hiển thị). Xem utils/presenceFlush.ts.
-  const presencePatchQueueRef = useRef<PresencePatchQueue | null>(null);
-  if (!presencePatchQueueRef.current) {
-    presencePatchQueueRef.current = createPresencePatchQueue();
-  }
   // Đợt 5 (4B.2): khoá định danh (studentId/playerId) đã bị giải phóng chỗ ở ván hiện
   // tại (chế độ không phải BELL — bản ghi đã bị dọn): còn đang PLAYING thì chưa cho
   // vào lại, trận về LOBBY (ván sau) mới vào lại bình thường.
@@ -652,16 +286,15 @@ export const App: React.FC = () => {
       redPlayers: [],
       bluePlayers: [],
       spectators: 0,
-      bossHP: 10000,
-      maxBossHP: 10000,
+      bossHP: 1000,
+      maxBossHP: 1000,
       settings: {
         roomCapacity: 200,
         max3DRenderCount: 10,
         questionDurationSec: 30,
         questionDurationTfSec: 60,
         questionDurationSaSec: 60,
-        bossMaxHP: 10000,
-        antiAiRequireFullscreen: true
+        bossMaxHP: 1000
       }
     };
 
@@ -676,13 +309,7 @@ export const App: React.FC = () => {
             const parsed = JSON.parse(savedStr);
             // Tách answeredQKeys khỏi dữ liệu trận: khôi phục vào ref chống trùng đáp án,
             // không để lọt vào matchState.
-            const { answeredQKeys: savedAnsweredQKeys, answeredDetails: savedAnsweredDetails, awayReportKeys: savedAwayReportKeys, ...parsedState } = parsed;
-            // 🛡️ Chống AI ngoài: khôi phục khoá khử trùng báo cáo vi phạm kèm snapshot.
-            if (Array.isArray(savedAwayReportKeys)) {
-              awayReportKeysRef.current = new Set(
-                savedAwayReportKeys.filter((k: any) => typeof k === 'string')
-              );
-            }
+            const { answeredQKeys: savedAnsweredQKeys, answeredDetails: savedAnsweredDetails, ...parsedState } = parsed;
             if (Array.isArray(savedAnsweredQKeys)) {
               answeredQKeysRef.current = new Set(
                 savedAnsweredQKeys.filter((k: any) => typeof k === 'string')
@@ -730,126 +357,19 @@ export const App: React.FC = () => {
   const heartbeatRef = useRef<any>(null);
 
   // Save subjects database changes to localStorage & sync to cloud
-  // 💾 LƯU KHO ĐỀ BỀN (18/11/2026) — thay cho bản cũ ghi localStorage trong
-  // try/catch NUỐT MỌI LỖI (nguyên nhân gốc vụ mất đề tối 17/11: đề có ảnh
-  // base64 làm JSON vượt quota ~5MB, setItem ném QuotaExceededError bị nuốt
-  // im lặng trong khi giao diện vẫn báo "đã lưu"). Nay:
-  //  (1) IndexedDB là kho chính (quota lớn hơn localStorage rất nhiều);
-  //  (2) MỌI lỗi ghi đều trả ra + hiện thông báo, không nuốt;
-  //  (3) đẩy phần chênh lên Firebase kc3d_decks theo mã máy (dự phòng đổi
-  //      máy/trình duyệt); (4) bản gương localStorage chỉ ghi khi đủ nhỏ.
-  const saveSubjects = async (
-    newDB: Record<string, SubjectData>
-  ): Promise<{ localOk: boolean; fbError?: string }> => {
-    // 🖼️ TÁCH HÌNH (18/11/2026): bộ đề mới/sửa còn mang ảnh data: nhúng
-    // thẳng (nạp từ Word, dán, nhập JSON...) được tách NGAY tại đây — ảnh
-    // vào kho hình riêng theo hash nội dung (1 ảnh duy nhất chỉ 1 bản),
-    // bản ghi đề chỉ giữ tham chiếu imgref:<hash>. AN TOÀN TUYỆT ĐỐI: kho
-    // hình ghi lỗi thì lùi về lưu NGUYÊN dạng data: như trước — không bao
-    // giờ để đề mang tham chiếu mà ảnh chưa nằm trong kho.
-    let effectiveDB = newDB;
-    let extractedImages = new Map<string, string>();
-    const extraction = extractImagesFromDB(newDB);
-    if (extraction.images.size > 0) {
-      try {
-        await storeExtractedImages(getImageBackend(), extraction.images);
-        effectiveDB = extraction.db;
-        extractedImages = extraction.images;
-      } catch {
-        effectiveDB = newDB;
-        extractedImages = new Map<string, string>();
-      }
-    }
-    const prevDB = subjectsDBRef.current;
-    setSubjectsDB(effectiveDB);
-    subjectsDBRef.current = effectiveDB;
-
-    // Dập dấu thời gian: bộ đề thay đổi (khác tham chiếu) -> updatedAt = now;
-    // bộ đề biến mất -> tombstone = now (để hợp nhất không hồi sinh nhầm).
-    const now = Date.now();
-    const prevSnap = deckSnapshotRef.current;
-    const nextDecks: Record<string, DeckRecord> = {};
-    for (const key of Object.keys(effectiveDB)) {
-      const prevRec = prevSnap.decks[key];
-      const changed = !prevDB[key] || prevDB[key] !== effectiveDB[key] || !prevRec;
-      nextDecks[key] = {
-        subject: effectiveDB[key],
-        updatedAt: changed ? now : prevRec!.updatedAt
-      };
-    }
-    const nextTombstones = { ...prevSnap.tombstones };
-    for (const key of Object.keys(prevDB)) {
-      if (!(key in effectiveDB)) nextTombstones[key] = now;
-    }
-    const nextSnap: DeckSnapshot = { decks: nextDecks, tombstones: nextTombstones };
-    deckSnapshotRef.current = nextSnap;
-
-    let localOk = true;
+  const saveSubjects = (newDB: Record<string, SubjectData>) => {
+    setSubjectsDB(newDB);
     try {
-      await persistSnapshotDiff(getDeckBackend(), prevSnap, nextSnap);
-    } catch (e: any) {
-      localOk = false;
-      setDeckSaveNotice({
-        kind: 'error',
-        text: `❌ LƯU KHO ĐỀ THẤT BẠI trên máy này: ${e?.message || 'không ghi được xuống IndexedDB'}. Đề đang hiển thị có thể MẤT khi tải lại trang — Thầy/Cô hãy Xuất file đồng bộ ngay để giữ bản sao, kiểm tra dung lượng máy rồi thử lại.`
-      });
-    }
-
-    // Bản gương localStorage (đường đọc cũ + công cụ ngoài) = KÊNH PHỤ:
-    // attemptSubjectsMirror ĐO TRƯỚC tổng dung lượng, vượt ngân sách an
-    // toàn thì bỏ qua lặng lẽ KHÔNG thử ghi; ghi lỗi cũng trả về lặng lẽ.
-    // 🔥 Hotfix 18/11: TUYỆT ĐỐI không để chuyện của bản gương (kể cả lỗi
-    // quota thô "Failed to execute 'setItem'...") lọt vào alert/banner
-    // lưu — giáo viên chỉ cần biết kết quả của kho chính IndexedDB và
-    // bản sao mây theo mã máy (kc3d_decks).
-    try {
-      // Bản gương là kênh cho ĐƯỜNG ĐỌC CŨ (chưa biết tham chiếu imgref)
-      // nên phải ghi dạng TỰ CHỨA ẢNH (resolve từ bộ đệm kho hình) như
-      // trước; luật đo-trước-chống-chôn-legacy của attemptSubjectsMirror
-      // vẫn áp nguyên — kho nhiều ảnh thì bản gương tự bỏ qua như cũ.
-      attemptSubjectsMirror(localStorage, resolveImagesInDB(effectiveDB, getCachedImage));
-    } catch {}
-
-    // Đẩy phần chênh lên Firebase theo mã máy (bản sao dự phòng tự động):
-    // đề lên subtree kc3d_decks, ảnh mới tách lên subtree kc3d_images —
-    // lỗi ở một trong hai đều tính là "bản sao mây chưa lên được".
-    let fbError: string | undefined;
-    if (localOk) {
-      try {
-        await pushDeckDiffToCloud(defaultFetch, getMachineId(localStorage), prevSnap, nextSnap);
-        if (extractedImages.size > 0) {
-          await pushImagesToCloud(defaultFetch, getMachineId(localStorage), extractedImages);
-        }
-      } catch (e: any) {
-        fbError = e?.message || 'không rõ';
-      }
-    }
-
-    if (localOk) {
-      setDeckSaveNotice({
-        kind: fbError ? 'warning' : 'success',
-        text: fbError
-          ? `⚠️ Đã lưu bền trên máy này lúc ${new Date(now).toLocaleTimeString('vi-VN')} — bản sao mây theo mã máy chưa lên được (${fbError}), lần lưu sau sẽ đẩy bù.`
-          : `✅ Đã lưu kho đề bền trên máy này lúc ${new Date(now).toLocaleTimeString('vi-VN')} (IndexedDB + bản sao mây theo mã máy).`
-      });
-    }
-
-    // Sao lưu mây tự động của hệ đồng bộ CŨ (nếu giáo viên đã bật) — chạy
-    // nền; trạng thái của nó từ nay CHỈ ghi chú lặng trong modal Đồng bộ,
-    // không leo lên banner/alert lưu (triggerAutoCloudSync tự lo việc đó).
-    // Trạng thái sao lưu CHÍNH của lần lưu này là kc3d_decks ở trên.
-    triggerAutoCloudSync(effectiveDB, currentSubjectKeyRef.current, quizListRef.current);
-    return { localOk, fbError };
+      localStorage.setItem('thpt_mangthit_subjects_v10', JSON.stringify(newDB));
+    } catch (e) {}
+    triggerAutoCloudSync(newDB, currentSubjectKeyRef.current, quizListRef.current);
   };
 
   const handleSelectSubject = (key: string) => {
     if (subjectsDB[key]) {
       setCurrentSubjectKey(key);
       currentSubjectKeyRef.current = key;
-      // 🖼️ Kho đề lưu dạng tham chiếu imgref:<hash> — nhúng lại ảnh thật
-      // TRƯỚC khi parse để danh sách câu (và payload phát xuống học sinh
-      // qua MQTT) mang data URL thật y hệt trước đây.
-      const parsed = parseHTMLToQuiz(resolveImagesInHtml(subjectsDB[key].html, getCachedImage).html);
+      const parsed = parseHTMLToQuiz(subjectsDB[key].html);
       if (parsed.length > 0) {
         const normalized = parsed.map((q, idx) => ({ ...q, qid: idx, rightCount: 0, wrongCount: 0 }));
         setQuizList(normalized);
@@ -903,13 +423,7 @@ export const App: React.FC = () => {
         eliminated: false,
         fastScore: 0,
         lastDelta: 0,
-        lastTimeSec: null,
-        // Trận mới: lượt cược đặc biệt + lá chắn An Toàn làm mới (luật 17/11/2026).
-        hasUsedSpecialWager: false,
-        safeShieldUsed: false,
-        // Trận mới: bộ đếm vi phạm quy chế thi làm mới.
-        awayViolations: 0,
-        awayBySource: undefined
+        lastTimeSec: null
       });
       const nextMS: MatchState = {
         ...prev,
@@ -978,7 +492,7 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleSaveCurrentQuizToSubject = async (parsedQuiz: QuizItem[], html: string, silent?: boolean) => {
+  const handleSaveCurrentQuizToSubject = (parsedQuiz: QuizItem[], html: string, silent?: boolean) => {
     const current = subjectsDB[currentSubjectKey];
     if (!current) return;
     const normalized = parsedQuiz.map((q, idx) => ({ ...q, qid: idx, rightCount: 0, wrongCount: 0 }));
@@ -991,7 +505,7 @@ export const App: React.FC = () => {
       name: `${baseName} (${parsedQuiz.length} câu)`
     };
     const nextDB = { ...subjectsDB, [currentSubjectKey]: updatedSubj };
-    const saveRes = await saveSubjects(nextDB);
+    saveSubjects(nextDB);
     const safeIdx = Math.min(Math.max(0, matchStateRef.current.globalQIndex), Math.max(0, normalized.length - 1));
     const curQ = normalized[safeIdx] ? { ...normalized[safeIdx], qIndex: safeIdx, totalQuestions: normalized.length } : undefined;
     CloudNetwork.sendMessage({
@@ -1004,18 +518,7 @@ export const App: React.FC = () => {
       broadcastHeartbeatRef.current(matchStateRef.current, normalized, activeRoomId);
     }, 20);
     if (!silent) {
-      // 💾 TRUNG THỰC (18/11/2026): báo đúng kết quả ghi bền thật — trước đây
-      // alert "đã lưu thành công" vô điều kiện dù localStorage đã ném lỗi
-      // hết quota và nuốt im lặng (gốc rễ vụ mất đề tối 17/11).
-      if (saveRes.localOk) {
-        alert(
-          `✅ Đã lưu bền ${parsedQuiz.length} câu hỏi vào "${updatedSubj.name}" lúc ${new Date().toLocaleTimeString('vi-VN')} — đã ghi vào kho bền trên máy này (IndexedDB)${saveRes.fbError ? ' (bản sao mây theo mã máy sẽ đẩy bù lần lưu sau)' : ' + bản sao mây theo mã máy'}. Tải lại trang đề vẫn còn nguyên.`
-        );
-      } else {
-        alert(
-          `❌ LƯU THẤT BẠI: chưa ghi bền được kho đề xuống máy này. Đề đang hiển thị có thể mất khi tải lại trang!\n\nThầy/Cô hãy Xuất file đồng bộ ngay để giữ bản sao, kiểm tra dung lượng máy rồi bấm lưu lại.`
-        );
-      }
+      alert(`✅ Đã lưu và đồng bộ thành công ${parsedQuiz.length} câu hỏi vào môn "${updatedSubj.name}"!`);
     }
   };
 
@@ -1168,13 +671,7 @@ export const App: React.FC = () => {
         eliminated: false,
         fastScore: 0,
         lastDelta: 0,
-        lastTimeSec: null,
-        // Trận mới: lượt cược đặc biệt + lá chắn An Toàn làm mới (luật 17/11/2026).
-        hasUsedSpecialWager: false,
-        safeShieldUsed: false,
-        // Trận mới: bộ đếm vi phạm quy chế thi làm mới.
-        awayViolations: 0,
-        awayBySource: undefined
+        lastTimeSec: null
       });
       const nextMS: MatchState = {
         ...prev,
@@ -1253,9 +750,7 @@ export const App: React.FC = () => {
       const payload = JSON.stringify({
         ...state,
         answeredQKeys: Array.from(answeredQKeysRef.current),
-        answeredDetails: Array.from(answeredDetailsRef.current.entries()),
-        // 🛡️ Chống AI ngoài: khoá khử trùng báo cáo vi phạm đi cùng snapshot.
-        awayReportKeys: Array.from(awayReportKeysRef.current)
+        answeredDetails: Array.from(answeredDetailsRef.current.entries())
       });
       sessionStorage.setItem('kc3d_host_saved_state_' + roomId, payload);
       localStorage.setItem('kc3d_host_saved_state_' + roomId, payload);
@@ -1303,8 +798,7 @@ export const App: React.FC = () => {
           const payload = JSON.stringify({
             ...matchStateRef.current,
             answeredQKeys: Array.from(answeredQKeysRef.current),
-            answeredDetails: Array.from(answeredDetailsRef.current.entries()),
-            awayReportKeys: Array.from(awayReportKeysRef.current)
+            answeredDetails: Array.from(answeredDetailsRef.current.entries())
           });
           sessionStorage.setItem('kc3d_host_saved_state_' + activeRoomId, payload);
           localStorage.setItem('kc3d_host_saved_state_' + activeRoomId, payload);
@@ -1322,85 +816,6 @@ export const App: React.FC = () => {
       window.removeEventListener('pagehide', saveSnapshotSync);
     };
   }, [activeRoomId, isDirectStudent]);
-
-  // Hệ CẤP ĐỘ — GHI XP CUỐI TRẬN (phía HOST, zero-tải trong lúc thi):
-  // chỉ chạy khi trạng thái vừa vào ENDED. Chờ 2s cho các tin vào phòng trễ
-  // kịp gắn deviceId vào bản ghi, rồi lập kế hoạch ghi bằng planMatchXpFlush
-  // từ SỔ ĐÁP ÁN của host (answeredDetails — KHÔNG tin bộ đếm correct trên
-  // bản ghi người chơi nữa: nút "THI ĐẤU TRẬN MỚI" ở màn kết reset bộ đếm về
-  // 0 rồi kết thúc ngay từng sinh một "trận ma" trừ oan 28 câu sai cho cả
-  // phòng, sự cố 17/11/2026) và xả ghi rải theo lô lên kc3d_students —
-  // fire-and-forget, lỗi không bao giờ ảnh hưởng màn kết. Trận không có đáp
-  // án nào trong sổ → plan = null → bỏ qua hẳn (không ghi, không đặt dấu).
-  // Chống ghi đúp 2 lớp: mã trận tất định suy từ KẾT QUẢ SUY RA (F5 ở màn
-  // kết / bộ đếm bị reset vẫn ra cùng mã của trận thật) + cờ tại máy host
-  // (localStorage) + lastMatchId trên từng bản ghi Firebase.
-  const xpFlushedMatchesRef = useRef<Set<string>>(new Set());
-  useEffect(() => {
-    if (isDirectStudent || !activeRoomId) return;
-    if (matchState.status !== 'ENDED') return;
-    const timer = setTimeout(() => {
-      try {
-        const ms = matchStateRef.current;
-        if (!ms || ms.status !== 'ENDED') return;
-        const plan = planMatchXpFlush({
-          roomId: activeRoomId,
-          players: [...ms.redPlayers, ...ms.bluePlayers],
-          detailsEntries: answeredDetailsRef.current.entries(),
-          deckLength: quizListRef.current.length,
-          globalQIndex: ms.globalQIndex,
-          gameType: ms.gameType
-        });
-        if (!plan) return;
-        const matchId = plan.matchId;
-        if (xpFlushedMatchesRef.current.has(matchId)) return;
-        const markerKey = 'kc3d_xp_written_' + activeRoomId;
-        try {
-          if (localStorage.getItem(markerKey) === matchId) {
-            xpFlushedMatchesRef.current.add(matchId);
-            return;
-          }
-        } catch { /* bỏ qua */ }
-        xpFlushedMatchesRef.current.add(matchId);
-        void flushMatchXp({ fetchFn: defaultFetch, now: () => Date.now() }, plan.updates, matchId)
-          .then(() => {
-            try { localStorage.setItem(markerKey, matchId); } catch { /* bỏ qua */ }
-          })
-          .catch(() => { /* ghi XP là phụ — nuốt mọi lỗi */ });
-      } catch { /* tuyệt đối không để việc ghi XP làm lỗi màn kết */ }
-    }, 2000);
-    return () => clearTimeout(timer);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [matchState.status, activeRoomId, isDirectStudent]);
-
-  // XP SAU TRẬN CHUẨN cho màn kết (phía HOST): cùng MỘT kế hoạch
-  // planMatchXpFlush mà đường ghi dùng (suy từ sổ đáp án + số câu đã mở)
-  // → số XP Grand Finale/Top 10 hiển thị luôn bằng đúng số sẽ ghi, kể cả
-  // khi trận kết thúc giữa chừng hay bộ đếm trên bản ghi đã bị reset.
-  // Ngoài ENDED trả undefined (HostArenaView giữ hành vi cũ); ENDED mà
-  // không lập được kế hoạch (trận không có đáp án) trả bảng RỖNG → mọi HS
-  // hiển thị XP lúc vào phòng (đúng sự thật: không có gì được ghi).
-  const authoritativePostMatchXp: Record<string, number> | undefined = useMemo(() => {
-    if (isDirectStudent || !activeRoomId) return undefined;
-    if (matchState.status !== 'ENDED') return undefined;
-    try {
-      const plan = planMatchXpFlush({
-        roomId: activeRoomId,
-        players: [...matchState.redPlayers, ...matchState.bluePlayers],
-        detailsEntries: answeredDetailsRef.current.entries(),
-        deckLength: quizList.length,
-        globalQIndex: matchState.globalQIndex,
-        gameType: matchState.gameType
-      });
-      return plan ? plan.postMatchXpByDeviceId : {};
-    } catch {
-      return {};
-    }
-    // answeredDetailsRef thực tế đã đông cứng khi ENDED (phía HS khoá gửi
-    // đáp án ngay khi nhận MATCH_ENDED; PULL_CORRECT cũng return sớm ở
-    // ENDED) nên đọc trong useMemo theo status/roster là an toàn.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [matchState.status, matchState.redPlayers, matchState.bluePlayers, matchState.globalQIndex, matchState.gameType, quizList.length, activeRoomId, isDirectStudent]);
 
   // Nếu là phiên phục hồi sau F5, đối soát danh sách học sinh với server để không bỏ sót bạn nào
   useEffect(() => {
@@ -1507,9 +922,6 @@ export const App: React.FC = () => {
         score: p.fastScore || 0,
         fastScore: p.fastScore || 0,
         correct: p.correct || 0,
-        // Hệ CẤP ĐỘ: XP trước trận của HS để phía HS hiện icon cấp trên BXH —
-        // vẫn là tin HOST_HEARTBEAT sẵn có, chỉ thêm 1 trường nhỏ.
-        xp: p.xp || 0,
         lives: p.lives ?? 3,
         eliminated: Boolean(p.eliminated),
         rank: idx + 1
@@ -1545,7 +957,7 @@ export const App: React.FC = () => {
     // không kèm full quiz → gửi bản RÚT GỌN: bỏ top10/playerIds, đặt top10Unchanged.
     // Phía HS giữ nguyên top10/danh sách cũ khi thấy cờ này (xem StudentMobileView).
     const rosterSig =
-      top10List.map(p => `${p.id}:${p.score}:${p.correct}:${p.lives}:${p.eliminated ? 1 : 0}:${p.xp || 0}`).join(',') +
+      top10List.map(p => `${p.id}:${p.score}:${p.correct}:${p.lives}:${p.eliminated ? 1 : 0}`).join(',') +
       '|' +
       playerIds.join(',');
     const rosterUnchanged = !shouldIncludeFullQuiz && rosterSig === lastHeartbeatRosterSigRef.current;
@@ -1565,10 +977,7 @@ export const App: React.FC = () => {
         currentMS.questionPause && currentMS.questionPause.qIndex === safeIdx
           ? currentMS.questionPause.remainingSec
           : undefined,
-      // 🛡️ Chống AI ngoài: công tắc bắt buộc toàn màn hình đi theo nhịp tim
-      // sẵn có xuống HS (không thêm tin riêng). Luật xử lý vi phạm là luật
-      // cứng toàn cục nên không cần phát xuống.
-      antiAiFs: currentMS.settings?.antiAiRequireFullscreen !== false,
+      ttsStudentEnabled: currentMS.settings?.ttsStudentEnabled === true,
       currentRound: currentMS.currentRound,
       redRoundWins: currentMS.redRoundWins,
       blueRoundWins: currentMS.blueRoundWins,
@@ -1611,12 +1020,10 @@ export const App: React.FC = () => {
     }
   }, [matchState.status, matchState.globalQIndex, matchState.currentRound, matchState.settings?.questionDurationSec, matchState.settings?.questionDurationTfSec, matchState.settings?.questionDurationSaSec, isDirectStudent]);
 
-  // Đợt 5 (4B.2): VÒNG QUÉT GIỮ CHỖ mỗi 5s — quá 90s im lặng hoàn toàn: bật cờ offline
+  // Đợt 5 (4B.2): VÒNG QUÉT GIỮ CHỖ mỗi 5s — quá 15s không tín hiệu: bật cờ offline
   // (host hiển thị xám "mất kết nối") nhưng giữ nguyên chỗ/điểm/mạng; quá 5 phút: giải
   // phóng chỗ theo luật từng chế độ (BELL: loại khỏi sàn giữ bản ghi khán giả;
   // TUG/FAST/BOSS: dọn bản ghi + khoá định danh tới hết ván đang PLAYING).
-  // Vòng quét này là TRỌNG TÀI DUY NHẤT của cờ hiển thị: will PLAYER_OFFLINE không
-  // còn đặt cờ (handler đã trung tính) — xem lý do ngưỡng 90s ở utils/presence.ts.
   useEffect(() => {
     if (isDirectStudent) return;
     const sweepTimer = setInterval(() => {
@@ -1624,32 +1031,20 @@ export const App: React.FC = () => {
       if (!ms || ms.status === 'ENDED') return;
       if (ms.redPlayers.length === 0 && ms.bluePlayers.length === 0) return;
       const now = Date.now();
-      // Đợt GIA CỐ TẢI: nhịp ping và van mất-thu co giãn theo quy mô phòng hiện
-      // tại — phòng càng đông, HS ping càng thưa (8–15s) nên van mất-thu phải
-      // nới tương ứng. Mốc "mất kết nối" NAY THỐNG NHẤT 90s ở mọi nấc
-      // (timing.offlineAfterMs) và giữ chỗ vẫn 5 phút ở mọi nấc (timing.holdMs).
+      // Đợt GIA CỐ TẢI: ngưỡng quét co giãn theo quy mô phòng hiện tại — phòng
+      // càng đông, HS ping càng thưa (8–15s) nên mốc "mất kết nối" và van mất-thu
+      // phải nới tương ứng, nếu không cả lớp bị xám/giải phóng oan dù vẫn đang
+      // ping đúng nhịp mới. Giữ chỗ vẫn 5 phút ở mọi nấc (timing.holdMs).
       const timing = presenceTimingForRoomSize(ms.redPlayers.length + ms.bluePlayers.length);
       const rxOutage = isHostReceptionOutage(lastHostRxAtRef.current, now, timing.outageMs);
       if (rxOutage) {
-        // Host đang ĐIẾC (không nhận được bất kỳ tin nào từ HS): ĐÔNG CỨNG vòng
-        // quét vô thời hạn — không bật cờ offline, không giải phóng ai. Mất thu là
-        // khiếm khuyết phía host/broker, KHÔNG phải bằng chứng HS đã rời phòng.
-        // BẢN CŨ CÓ LỐI THOÁT: mất thu quá 300s thì "quay lại quét bình thường" —
-        // mà lúc đó lastSeen của CẢ LỚP đều đã quá hạn 300s cùng lúc nên MỘT vòng
-        // quét giải phóng TOÀN BỘ danh sách (sự cố phòng 99197, 17/11/2026: đang
-        // câu 10, đã đếm 37 lượt trả lời, roster về 0 sạch trơn). Giữ danh sách
-        // nguyên vẹn khi điếc là vô hại: HS quay lại thì ân hạn ở nhánh hồi phục
-        // dưới đây xử lý, còn lớp tan thật thì thầy kết thúc/làm mới phòng tay.
         if (!rxOutageRef.current) { rxOutageRef.current = true; rxOutageSinceRef.current = lastHostRxAtRef.current; }
-        return;
+        if (now - rxOutageSinceRef.current <= timing.holdMs) return; // host đang điếc: không giải phóng ai oan
+        rxOutageRef.current = false; // mất thu quá cả thời gian giữ chỗ → quay lại quét bình thường
       } else if (rxOutageRef.current) {
         rxOutageRef.current = false;
-        // Vừa hồi phục thu: ân hạn — làm mới lastSeen cho MỌI bản ghi chưa bị giải
-        // phóng chỗ. Thời gian host ĐIẾC không phải im lặng của HS: bản ghi đang
-        // mang cờ cũng được ân hạn như mọi bản ghi khác (cờ nay không còn mang
-        // "thẩm quyền will" — handler PLAYER_OFFLINE đã trung tính, vòng quét
-        // theo tuổi lastSeen là trọng tài duy nhất).
-        [...ms.redPlayers, ...ms.bluePlayers].forEach(p => { if (!p.holdReleased) lastSeenByIdRef.current.set(p.id, now); });
+        // Vừa hồi phục thu: ân hạn — làm mới lastSeen cho mọi bản ghi CHƯA bị will đánh dấu offline và chưa bị giải phóng
+        [...ms.redPlayers, ...ms.bluePlayers].forEach(p => { if (p.offline !== true && !p.holdReleased) lastSeenByIdRef.current.set(p.id, now); });
       }
       const result = sweepPlayerPresence(ms.redPlayers, ms.bluePlayers, ms.gameType, now, lastSeenByIdRef.current, timing);
       if (result.releasedIds.length > 0) {
@@ -1684,34 +1079,6 @@ export const App: React.FC = () => {
     });
   };
 
-  // XẢ HÀNG ĐỢI VÁ HIỆN DIỆN: áp mọi vá hiển thị (gỡ cờ offline + lastSeen
-  // hiển thị) đang chờ bằng ĐÚNG MỘT setMatchState; lô vá không đổi gì thì bỏ
-  // qua hoàn toàn (không render). Chỉ dùng refs + setMatchState (ổn định) nên
-  // an toàn khi bị interval/handler gọi ở bất kỳ thời điểm nào.
-  const flushPresencePatches = () => {
-    const queue = presencePatchQueueRef.current;
-    if (!queue || queue.isEmpty()) return;
-    const patches = queue.drain();
-    setMatchState(prev => {
-      const applied = applyPresencePatches(prev.redPlayers, prev.bluePlayers, patches);
-      if (!applied.changed) return prev;
-      const nextState = { ...prev, redPlayers: applied.redPlayers, bluePlayers: applied.bluePlayers };
-      matchStateRef.current = nextState;
-      return nextState;
-    });
-  };
-  const flushPresencePatchesRef = useRef(flushPresencePatches);
-  flushPresencePatchesRef.current = flushPresencePatches;
-
-  // Xả định kỳ: interval đúng bằng chu kỳ xả → tối đa 2 lần xả/giây dù có bão
-  // tin gỡ cờ từ nhiều HS cùng lúc. Xả ngay khi có tin gameplay do handler gọi
-  // trực tiếp (vá đi cùng nhịp render của chính tin đó).
-  useEffect(() => {
-    if (isDirectStudent) return;
-    const t = setInterval(() => flushPresencePatchesRef.current(), PRESENCE_FLUSH_INTERVAL_MS);
-    return () => clearInterval(t);
-  }, [isDirectStudent]);
-
   // Host incoming message handler
   const handleHostIncomingMessage = (d: CloudMessage) => {
     if (!d || !d.type) return;
@@ -1721,30 +1088,6 @@ export const App: React.FC = () => {
       // Đợt 3 (2.3): HS xin phát lại gói đề thiếu — tầng mạng (network.ts) đã tự phát lại
       // đúng các gói đó từ bản đồ chunk theo quizHash, host không cần xử lý thêm ở đây.
       return;
-    }
-
-    // DẤU HIỆU SỐNG DÙNG CHUNG (sửa sự cố xám oan 17/11/2026): bất kỳ tin nào do
-    // HS gửi tới (đáp án, mở rương, hồ sơ, xin resync…) đều làm mới lastSeen và
-    // gỡ cờ offline NGAY — nguyên tắc: tin về được thì tuyệt đối không mang cờ
-    // mất kết nối. Trước đây việc gỡ cờ chỉ nằm ở handler PLAYER_PING/RESYNC/
-    // enter, còn đáp án chỉ ghi lastSeen vào ref nên cờ đã bật (will oan, một
-    // vòng quét lúc ping trễ) là chốt tới hết trận dù HS trả lời đều đặn.
-    if (STUDENT_SIGN_OF_LIFE_TYPES.has(d.type) && (d.playerId || d.studentId)) {
-      const lifeTarget = findPlayerByIdentity(
-        matchStateRef.current.redPlayers,
-        matchStateRef.current.bluePlayers,
-        d.playerId,
-        d.studentId
-      );
-      if (lifeTarget) {
-        const lifeNow = Date.now();
-        lastSeenByIdRef.current.set(lifeTarget.id, lifeNow);
-        if (lifeTarget.offline && !lifeTarget.holdReleased) {
-          // GOM HIỆN DIỆN: chỉ enqueue vá gỡ cờ — xả gộp tối đa 2 lần/giây
-          // hoặc ngay khi tin này là tin gameplay (xả ở thân handler dưới).
-          presencePatchQueueRef.current?.enqueue(lifeTarget.id, { offline: false, lastSeen: lifeNow });
-        }
-      }
     }
 
     if (d.type === 'PLAYER_PING') {
@@ -1762,32 +1105,44 @@ export const App: React.FC = () => {
       if (!pingTarget) return;
       lastSeenByIdRef.current.set(pingTarget.id, pingNow);
       if (pingTarget.offline && !pingTarget.holdReleased) {
-        // GOM HIỆN DIỆN: ping chỉ enqueue vá gỡ cờ, interval xả gộp xử lý —
-        // ping không bao giờ tự nó gây một lần render riêng nữa.
-        presencePatchQueueRef.current?.enqueue(pingTarget.id, { offline: false, lastSeen: pingNow });
+        setMatchState(prev => {
+          const upd = (p: Player): Player =>
+            p.id === pingTarget.id ? { ...p, offline: false, lastSeen: pingNow } : p;
+          const nextState = {
+            ...prev,
+            redPlayers: prev.redPlayers.map(upd),
+            bluePlayers: prev.bluePlayers.map(upd)
+          };
+          matchStateRef.current = nextState;
+          return nextState;
+        });
       }
       return;
     }
 
     if (d.type === 'PLAYER_OFFLINE') {
-      // TRUNG TÍNH HIỂN THỊ (diệt cờ oan tận gốc, 17/11/2026): will chỉ là tin đồn
-      // về một KẾT NỐI đã chết, KHÔNG phải bằng chứng HS đã rời phòng. Will bắn
-      // TRỄ là có thật: keepalive 30s nên broker chỉ phát hiện kết nối chết sau
-      // ~45s — lúc đó HS thường đã nối lại bằng kết nối mới và trả lời xong câu
-      // hiện tại; will của kết nối cũ tới SAU đáp án mà đặt cờ là xám oan cả tốp
-      // (will tới theo chùm khi một sự kiện mạng làm rớt nhiều máy cùng lúc).
-      // Vì vậy handler này KHÔNG đặt cờ, KHÔNG đụng lastSeen, KHÔNG đụng bản
-      // ghi: từ nay TUỔI lastSeen do vòng quét giữ chỗ quyết định là TRỌNG TÀI
-      // DUY NHẤT cho cờ hiển thị (im lặng hoàn toàn >90s mới xám, >300s mới
-      // giải phóng chỗ). HS chết thật thì lastSeen đứng yên, tuổi tự tăng qua
-      // các ngưỡng — không cần will "báo" hộ.
+      // Đợt 5 (4B.2): Last-Will của HS vừa bắn (rớt hẳn) — ĐÓNG BĂNG lastSeen tại thời
+      // điểm host nhận tin và bật cờ offline ngay, KHÔNG xoá bản ghi: vòng quét giữ
+      // chỗ sẽ đếm đủ 5 phút từ mốc đóng băng này mới giải phóng chỗ.
+      if (!d.playerId) return;
+      const offlineNow = Date.now();
+      setMatchState(prev => {
+        const target = findPlayerByIdentity(prev.redPlayers, prev.bluePlayers, d.playerId, d.studentId);
+        if (!target || target.holdReleased) return prev;
+        lastSeenByIdRef.current.set(target.id, offlineNow);
+        if (target.offline && target.lastSeen === offlineNow) return prev;
+        const upd = (p: Player): Player =>
+          p.id === target.id ? { ...p, offline: true, lastSeen: offlineNow } : p;
+        const nextState = {
+          ...prev,
+          redPlayers: prev.redPlayers.map(upd),
+          bluePlayers: prev.bluePlayers.map(upd)
+        };
+        matchStateRef.current = nextState;
+        return nextState;
+      });
       return;
     }
-
-    // Mọi tin còn lại đều là tin gameplay (resync, hồ sơ vào phòng, đáp án,
-    // power-up…): XẢ NGAY hàng đợi vá hiện diện TRƯỚC khi xử lý để vá gỡ cờ đi
-    // cùng nhịp render của chính tin này — không sinh thêm render riêng.
-    flushPresencePatches();
 
     if (d.type === 'RESYNC_REQUEST') {
       // Đợt 5 (4B.3): HS xin đồng bộ tường minh sau reconnect/F5/quay lại từ nền —
@@ -1803,9 +1158,17 @@ export const App: React.FC = () => {
       if (player) {
         lastSeenByIdRef.current.set(player.id, resyncNow);
         if (player.offline && !player.holdReleased) {
-          // GOM HIỆN DIỆN: enqueue vá gỡ cờ (xả gộp/định kỳ xử lý) thay cho
-          // setMatchState riêng như trước.
-          presencePatchQueueRef.current?.enqueue(player.id, { offline: false, lastSeen: resyncNow });
+          setMatchState(prev => {
+            const upd = (p: Player): Player =>
+              p.id === player.id ? { ...p, offline: false, lastSeen: resyncNow } : p;
+            const nextState = {
+              ...prev,
+              redPlayers: prev.redPlayers.map(upd),
+              bluePlayers: prev.bluePlayers.map(upd)
+            };
+            matchStateRef.current = nextState;
+            return nextState;
+          });
         }
       }
 
@@ -1936,11 +1299,7 @@ export const App: React.FC = () => {
               savedScore: d.savedScore,
               savedCorrect: d.savedCorrect,
               avatar: d.avatar,
-              ready: isReady,
-              // Hệ CẤP ĐỘ: mã máy + XP đi kèm tin vào phòng (chỉ hiển thị/ghi
-              // cuối trận — không đụng điểm trận).
-              deviceId: d.deviceId,
-              xp: d.xp
+              ready: isReady
             },
             Date.now()
           );
@@ -1970,8 +1329,6 @@ export const App: React.FC = () => {
             avatarChanged ||
             existing.offline !== updatedPlayer.offline ||
             existing.studentId !== updatedPlayer.studentId ||
-            existing.deviceId !== updatedPlayer.deviceId ||
-            existing.xp !== updatedPlayer.xp ||
             (existingRedIdx !== -1 && existingBlueIdx !== -1);
 
           // Chỉ phản hồi ENTER_CONFIRMED nhẹ (< 1KB, không đính kèm cả mảng quiz nặng) khi có thay đổi hoặc cách nhau > 8 giây để không làm nghẽn mạng khi 50+ HS cùng kết nối
@@ -2104,9 +1461,6 @@ export const App: React.FC = () => {
             id: d.playerId || 'hs_' + Math.random(),
             // Đợt 5 (4B.1/4B.2): gắn định danh bền + lastSeen ngay từ bản ghi đầu tiên.
             studentId: d.studentId || d.playerId,
-            // Hệ CẤP ĐỘ: mã máy toàn cục + XP HS tự đọc từ kc3d_students.
-            deviceId: d.deviceId,
-            xp: typeof d.xp === 'number' ? d.xp : undefined,
             lastSeen: Date.now(),
             offline: false,
             label: finalName,
@@ -2207,106 +1561,41 @@ export const App: React.FC = () => {
         });
       }
     }
-    else if (d.type === 'SCREEN_LEAVE_REPORT') {
-      // 🛡️ CHỐNG AI NGOÀI (18/11/2026): HS báo đã vi phạm quy chế thi ≥ 1s lúc câu
-      // hỏi đang mở. Tin này KHÔNG nằm trong SENSITIVE_COMMAND_TYPES nên không
-      // bị cổng chữ ký lệnh điều khiển chặn — host tự kiểm chữ ký RIÊNG của
-      // báo cáo (commandSign.verifyViolationReportSync, cùng khoá phòng) ngay
-      // tại đây: host có khoá mà chữ ký sai/thiếu → bỏ qua (không đếm, không
-      // ghi sổ); phòng cũ không khoá → nhận không ký như các tin thường.
-      const hostRoomKey = getStoredRoomKey(activeRoomId);
-      if (hostRoomKey) {
-        if (!d.sig || !verifyViolationReportSync(hostRoomKey, d as unknown as Record<string, unknown>, d.sig)) {
-          return;
-        }
-      }
-      // Khử trùng: 1 báo cáo chỉ được ghi sổ 1 lần (QoS 1 + phát lại của broker).
-      const dedupeKey = `${d.playerId || ''}|${d.studentId || ''}|${d.violationSeq ?? ''}|${d.globalQIndex ?? ''}`;
-      if (awayReportKeysRef.current.has(dedupeKey)) return;
-      awayReportKeysRef.current.add(dedupeKey);
-      setMatchState(prev => {
-        if (prev.status === 'ENDED') return prev;
-        const mat = materializePlayerFromScoringMessage(prev.redPlayers, prev.bluePlayers, d, Date.now());
-        const workRed = mat.redPlayers;
-        const workBlue = mat.bluePlayers;
-        const withProvisional = (base: MatchState): MatchState =>
-          mat.materialized ? { ...base, redPlayers: workRed, bluePlayers: workBlue } : base;
-        const pObj = mat.player;
-        if (!pObj) return withProvisional(prev);
-        if (mat.materialized) {
-          mat.releasedKeysToClear.forEach(k => releasedHoldKeysRef.current.delete(k));
-        }
-        lastSeenByIdRef.current.set(pObj.id, Date.now());
-        const src: 'APP' | 'FS' | 'SPLIT' | 'FOCUS' =
-          d.awaySource === 'FS' || d.awaySource === 'SPLIT' || d.awaySource === 'FOCUS'
-            ? d.awaySource
-            : 'APP';
-        const newCount = (pObj.awayViolations || 0) + 1;
-        pObj.awayViolations = newCount;
-        const prevBySource = pObj.awayBySource || {};
-        pObj.awayBySource = { ...prevBySource, [src]: (prevBySource[src] || 0) + 1 };
-        // LUẬT CỨNG: ghi câu dính vi phạm vào SỔ ĐÁP ÁN sẵn có như "sai —
-        // vi phạm quy chế" (đi đúng đường khử trùng của PULL_CORRECT/
-        // FREEZE_WRONG: cùng answeredQKeysRef + answeredDetailsRef — đáp án
-        // thật đến sau cho câu này tự bị chặn vì câu đã chốt, XP cuối trận
-        // suy từ sổ này nên nhất quán). KHÔNG khoá máy HS, KHÔNG trừ điểm
-        // cược/mạng tại đây: phía HS cũng không gửi FREEZE_WRONG cho câu bị
-        // chốt sai vì vi phạm — em đó chơi tiếp các câu sau bình thường.
-        const answerKey =
-          typeof d.globalQIndex === 'number' ? answerKeyFor(pObj.id, d.globalQIndex) : null;
-        const plan = planAwayMark({
-          reportQIndex: d.globalQIndex,
-          currentQIndex: prev.globalQIndex,
-          alreadyAnswered: answerKey ? answeredQKeysRef.current.has(answerKey) : true
-        });
-        if (plan.markLedger && answerKey) {
-          answeredQKeysRef.current.add(answerKey);
-          answeredDetailsRef.current.set(answerKey, {
-            isCorrect: false,
-            selectedOptionOriginalIdx: null,
-            awayLocked: true,
-            awaySource: src
-          });
-        }
-        return withProvisional({ ...prev, redPlayers: workRed, bluePlayers: workBlue });
-      });
-    }
     else if (d.type === 'PULL_CORRECT') {
       setMatchState(prev => {
         if (prev.status === 'ENDED') return prev;
-        // Sửa sự cố "CHƠI MÀ VÔ HÌNH" (17/11/2026, phòng 65521, HS "Vip" câu 5 —
-        // banner "⚡ Tia chớp: Vip" hiện mà BXH/sân khấu không có Vip): đáp án
-        // mang định danh + tên thật mà roster chưa có bản ghi → VẬT CHẤT HOÁ bản
-        // ghi tạm BẤT BIẾN ngay trong lần cập nhật này qua helper thuần
-        // materializePlayerFromScoringMessage (utils/presence.ts). Bản cũ tự GÁN
-        // prev.redPlayers/prev.bluePlayers (mutate state cũ) TRƯỚC điểm return
-        // sớm vì trùng đáp án: return cùng tham chiếu prev → React bailout,
-        // bản ghi chỉ tồn tại như tác dụng phụ trên object cũ, dễ bị lần ghi
-        // state dựng từ snapshot khác đè mất, trong khi answerKey/firstBlood đã
-        // bị đốt nên không đáp án nào về sau dựng lại được. Nay hai mảng làm
-        // việc (workRed/workBlue) đi theo MỌI return của handler — kể cả return
-        // sớm vì trùng đáp án — nên bản ghi tạm không thể bị đánh rơi.
-        const mat = materializePlayerFromScoringMessage(prev.redPlayers, prev.bluePlayers, d, Date.now());
-        const workRed = mat.redPlayers;
-        const workBlue = mat.bluePlayers;
-        if (mat.materialized && mat.player) {
-          // Đáp án trực tiếp giữa trận là bằng chứng hiện diện mạnh hơn quyết
-          // định giải phóng chỗ cũ: gỡ định danh khỏi releasedHoldKeys để vòng
-          // hoàn thiện hồ sơ (sendEnter → gộp mergePlayerRecord) không bị cổng
-          // holdKeyHit chặn nữa. Luật "bị loại" của BELL không bị ảnh hưởng:
-          // BELL giữ bản ghi khán giả khi giải phóng, không qua đường xoá này.
-          mat.releasedKeysToClear.forEach(k => releasedHoldKeysRef.current.delete(k));
-          lastSeenByIdRef.current.set(mat.player.id, mat.player.lastSeen || Date.now());
+        const allP = [...prev.redPlayers, ...prev.bluePlayers];
+        // Đợt 5 (4B.1): đáp án cũng mang studentId — tra bản ghi theo định danh bền
+        // trước để đáp án của HS quay lại (playerId mới) vẫn cộng vào đúng bản ghi cũ.
+        let pObj = findPlayerByIdentity(prev.redPlayers, prev.bluePlayers, d.playerId, d.studentId) || undefined;
+        if (!pObj && d.playerId && d.playerName && d.playerName.trim().length >= 1) {
+          const assignedTeam: 'RED' | 'BLUE' = d.team || (prev.redPlayers.length <= prev.bluePlayers.length ? 'RED' : 'BLUE');
+          pObj = {
+            id: d.playerId,
+            studentId: d.studentId || d.playerId,
+            lastSeen: Date.now(),
+            label: d.playerName.trim(),
+            team: assignedTeam,
+            ready: true,
+            spawned: false,
+            correct: 0,
+            freeze: 0,
+            role: 'PULLER',
+            lives: 3,
+            wrongTotal: 0,
+            streak: 0,
+            eliminated: false,
+            fastScore: 0,
+            avatar: d.avatar
+          };
+          if (assignedTeam === 'RED') prev.redPlayers = [...prev.redPlayers, pObj];
+          else prev.bluePlayers = [...prev.bluePlayers, pObj];
         }
-        const withProvisional = (base: MatchState): MatchState =>
-          mat.materialized ? { ...base, redPlayers: workRed, bluePlayers: workBlue } : base;
-        const allP = [...workRed, ...workBlue];
-        const pObj = mat.player || undefined;
-        if (!pObj || (prev.gameType === 'BELL' && pObj.eliminated)) return withProvisional(prev);
+        if (!pObj || (prev.gameType === 'BELL' && pObj.eliminated)) return prev;
 
         const targetQIdx = typeof d.globalQIndex === 'number' ? d.globalQIndex : prev.globalQIndex;
         const answerKey = answerKeyFor(pObj.id, targetQIdx);
-        if (answeredQKeysRef.current.has(answerKey)) return withProvisional(prev);
+        if (answeredQKeysRef.current.has(answerKey)) return prev;
         answeredQKeysRef.current.add(answerKey);
         // Đợt 5 (4B.2/4B.3): đáp án là bằng chứng HS đang sống + lưu lựa chọn để RESYNC.
         lastSeenByIdRef.current.set(pObj.id, Date.now());
@@ -2336,10 +1625,6 @@ export const App: React.FC = () => {
 
         const studentElapsedSec = typeof d.elapsedSec === 'number' ? d.elapsedSec : 2.0;
         const wager = d.wagerLevel || 1;
-        // Luật cược mới (17/11/2026): host theo dõi lượt cược đặc biệt theo
-        // từng người chơi — đáp án (đúng hoặc sai) ở mức x1.5/x2.5 là đã dùng
-        // lượt duy nhất của trận; ma trận phạt kẹp wager về 1 từ đó về sau.
-        if (wager > 1) pObj.hasUsedSpecialWager = true;
         const firstBloodBonus = isFirstBlood ? 500 : 0;
         const worldEventMultiplier = prev.activeWorldEvent === 'GOLDEN_X2' ? 2 : 1;
         const baseGained = typeof d.gainedPts === 'number' && d.gainedPts > 0 ? d.gainedPts : 1000;
@@ -2422,8 +1707,8 @@ export const App: React.FC = () => {
             firstBloodPlayerId: isFirstBlood ? pObj.id : prev.firstBloodPlayerId,
             firstBloodPlayerName: isFirstBlood ? pObj.label : prev.firstBloodPlayerName,
             liveFeed: nextFeed,
-            redPlayers: [...workRed],
-            bluePlayers: [...workBlue]
+            redPlayers: [...prev.redPlayers],
+            bluePlayers: [...prev.bluePlayers]
           };
         }
 
@@ -2451,8 +1736,8 @@ export const App: React.FC = () => {
             firstBloodPlayerId: isFirstBlood ? pObj.id : prev.firstBloodPlayerId,
             firstBloodPlayerName: isFirstBlood ? pObj.label : prev.firstBloodPlayerName,
             liveFeed: nextFeed,
-            redPlayers: [...workRed],
-            bluePlayers: [...workBlue]
+            redPlayers: [...prev.redPlayers],
+            bluePlayers: [...prev.bluePlayers]
           };
         }
 
@@ -2483,8 +1768,8 @@ export const App: React.FC = () => {
             firstBloodPlayerId: isFirstBlood ? pObj.id : prev.firstBloodPlayerId,
             firstBloodPlayerName: isFirstBlood ? pObj.label : prev.firstBloodPlayerName,
             liveFeed: nextFeed,
-            redPlayers: [...workRed],
-            bluePlayers: [...workBlue]
+            redPlayers: [...prev.redPlayers],
+            bluePlayers: [...prev.bluePlayers]
           };
         }
 
@@ -2512,8 +1797,8 @@ export const App: React.FC = () => {
           firstBloodPlayerId: isFirstBlood ? pObj.id : prev.firstBloodPlayerId,
           firstBloodPlayerName: isFirstBlood ? pObj.label : prev.firstBloodPlayerName,
           liveFeed: nextFeed,
-          redPlayers: [...workRed],
-          bluePlayers: [...workBlue]
+          redPlayers: [...prev.redPlayers],
+          bluePlayers: [...prev.bluePlayers]
         };
       });
     }
@@ -2588,26 +1873,14 @@ export const App: React.FC = () => {
     }
     else if (d.type === 'FREEZE_WRONG') {
       setMatchState(prev => {
-        // Như PULL_CORRECT (sửa sự cố "chơi mà vô hình" 17/11/2026): đáp án SAI
-        // cũng là tin ghi điểm mang định danh + tên thật — HS chưa có bản ghi
-        // phải được VẬT CHẤT HOÁ bản ghi tạm trong cùng lần cập nhật này. Bản
-        // cũ KHÔNG có fallback nào ở handler này: đáp án sai của HS lạ bị nuốt
-        // im lặng (return prev) và HS vô hình bền vững như ca PULL_CORRECT.
-        const mat = materializePlayerFromScoringMessage(prev.redPlayers, prev.bluePlayers, d, Date.now());
-        const workRed = mat.redPlayers;
-        const workBlue = mat.bluePlayers;
-        if (mat.materialized && mat.player) {
-          mat.releasedKeysToClear.forEach(k => releasedHoldKeysRef.current.delete(k));
-          lastSeenByIdRef.current.set(mat.player.id, mat.player.lastSeen || Date.now());
-        }
-        const withProvisional = (base: MatchState): MatchState =>
-          mat.materialized ? { ...base, redPlayers: workRed, bluePlayers: workBlue } : base;
-        const pObj = mat.player;
-        if (!pObj || (prev.gameType === 'BELL' && pObj.eliminated)) return withProvisional(prev);
+        const allP = [...prev.redPlayers, ...prev.bluePlayers];
+        // Đợt 5 (4B.1): tra theo định danh bền trước, như PULL_CORRECT.
+        const pObj = findPlayerByIdentity(prev.redPlayers, prev.bluePlayers, d.playerId, d.studentId);
+        if (!pObj || (prev.gameType === 'BELL' && pObj.eliminated)) return prev;
 
         const targetQIdx = typeof d.globalQIndex === 'number' ? d.globalQIndex : prev.globalQIndex;
         const answerKey = answerKeyFor(pObj.id, targetQIdx);
-        if (answeredQKeysRef.current.has(answerKey)) return withProvisional(prev);
+        if (answeredQKeysRef.current.has(answerKey)) return prev;
         answeredQKeysRef.current.add(answerKey);
         // Đợt 5 (4B.2/4B.3): đáp án sai cũng là tín hiệu sống + lưu lựa chọn cho RESYNC.
         lastSeenByIdRef.current.set(pObj.id, Date.now());
@@ -2636,35 +1909,17 @@ export const App: React.FC = () => {
           ? [...prev.blueAnsweredIds, pObj.id]
           : prev.blueAnsweredIds;
 
-        // LUẬT CƯỢC MỚI (thầy chốt 17/11/2026) — tính qua ma trận dùng chung
-        // utils/wagerPenalty.ts, ĐÚNG hàm phía HS dùng để tự tính hiển thị:
-        // • Lá chắn An Toàn 1 lần/trận: câu sai đầu tiên ở x1 miễn phạt ĐIỂM
-        //   (BELL vẫn mất mạng — lá chắn chỉ che điểm), tiêu hao ngay.
-        // • Từ câu sai thứ hai ở x1: phạt chuẩn 1000đ mọi mode; BELL thêm
-        //   −1 mạng. TUG KHÔNG còn đóng băng khi trả lời sai.
-        // • Liều Lĩnh x1.5 −300đ / Tất Tay x2.5 −800đ, khoá 1 lần/trận: host
-        //   theo dõi pObj.hasUsedSpecialWager và ma trận tự kẹp wager về 1
-        //   nếu đã dùng (chặn tin trùng/cũ áp lại mức đặc biệt).
-        // • d.shieldProtected: câu sai được Khiên Bất Tử/Khiên Bảo Vệ phía HS
-        //   che → 0 điểm 0 mạng, lá chắn An Toàn không bị tiêu hao.
-        const pen = computeWrongPenalty({
-          gameType: prev.gameType,
-          wagerLevel: wager,
-          specialWagerUsed: pObj.hasUsedSpecialWager === true,
-          safeShieldUsed: pObj.safeShieldUsed === true,
-          shieldProtected: d.shieldProtected === true
-        });
-        if (pen.usesSpecialWager) pObj.hasUsedSpecialWager = true;
-        if (pen.consumeSafeShield) pObj.safeShieldUsed = true;
-        const penalty = pen.pointsPenalty;
+        // Mức phạt chuẩn cược bản lĩnh:
+        // • An Toàn (x1): 0đ (không trừ)
+        // • Liều Lĩnh (x1.5): trừ 300đ
+        // • Tất Tay (x2.5): trừ 800đ
+        const penalty = wager === 2.5 ? 800 : wager === 1.5 ? 300 : 0;
 
         if (prev.gameType === 'BELL') {
           AudioFX.freezeCrack();
-          // Mạng: ưu tiên d.lives phía HS gửi (đã áp cùng ma trận, gồm cả
-          // hồi sinh từ rương); thiếu thì host tự trừ theo ma trận.
-          pObj.lives = typeof d.lives === 'number' ? d.lives : Math.max(0, (pObj.lives ?? 3) - pen.livesLoss);
+          pObj.lives = typeof d.lives === 'number' ? d.lives : Math.max(0, (pObj.lives ?? 3) - 1);
           // Trừ phạt trên sổ HOST — không nhận d.totalScore phía HS (sự cố 17/11/2026).
-          pObj.fastScore = applyPointsPenalty(pObj.fastScore || 0, penalty, 'BELL');
+          pObj.fastScore = Math.max(0, (pObj.fastScore || 0) - penalty);
           pObj.lastDelta = -penalty;
           if (pObj.lives <= 0) {
             pObj.eliminated = true;
@@ -2685,7 +1940,7 @@ export const App: React.FC = () => {
           pObj.lives = 3;
           pObj.eliminated = false;
           // Trừ phạt trên sổ HOST — không nhận d.totalScore phía HS (sự cố 17/11/2026).
-          pObj.fastScore = applyPointsPenalty(pObj.fastScore || 0, penalty, prev.gameType);
+          pObj.fastScore = (pObj.fastScore || 0) - penalty;
           pObj.lastDelta = -penalty;
 
           CloudNetwork.sendMessage({
@@ -2698,22 +1953,25 @@ export const App: React.FC = () => {
             bonusAwarded: false
           });
         } else {
-          // Trò Kéo Co (TUG): chỉ trừ điểm theo ma trận — luật đóng băng khi
-          // trả lời sai đã BỎ HOÀN TOÀN (thầy chốt 17/11/2026); đóng băng chỉ
-          // còn đến từ thẻ kỹ năng Đóng Băng đối thủ (USE_POWERUP).
+          // Trò Kéo Co (TUG)
           pObj.lives = 3;
           pObj.eliminated = false;
           // Trừ phạt trên sổ HOST — không nhận d.totalScore phía HS (sự cố 17/11/2026).
-          pObj.fastScore = applyPointsPenalty(pObj.fastScore || 0, penalty, 'TUG');
+          pObj.fastScore = (pObj.fastScore || 0) - penalty;
           pObj.lastDelta = -penalty;
+          if (prev.gameType === 'TUG') {
+            AudioFX.freezeCrack();
+            const freezeMs = wager === 2.5 ? 4000 : wager === 1.5 ? 3000 : 2000;
+            pObj.freeze = Date.now() + freezeMs;
+          }
         }
 
         return {
           ...prev,
           redAnsweredIds: nextRedAns,
           blueAnsweredIds: nextBlueAns,
-          redPlayers: [...workRed],
-          bluePlayers: [...workBlue]
+          redPlayers: [...prev.redPlayers],
+          bluePlayers: [...prev.bluePlayers]
         };
       });
     }
@@ -2721,19 +1979,6 @@ export const App: React.FC = () => {
 
   const handleHostIncomingMessageRef = useRef(handleHostIncomingMessage);
   handleHostIncomingMessageRef.current = handleHostIncomingMessage;
-
-  // DISPATCH ỔN ĐỊNH DUY NHẤT (cắt tải host, 17/11/2026): tầng mạng giao tin
-  // cho CẢ onMessageCallback LẪN hostMessageListener khi hai hàm KHÁC nhau
-  // (nó kiểm tra !==). Trước đây hai nơi đăng ký hai closure bọc khác nhau dù
-  // cùng trỏ về một handler → MỌI tin phía host bị xử lý 2 LẦN (updater chạy
-  // 2 lần, merge hồ sơ 2 lần…). Nay dùng MỘT instance hàm duy nhất cho cả hai
-  // đăng ký → tầng mạng tự khử còn 1 lần. Khi view là STUDENT_MOBILE (thầy thử
-  // HS trên cùng máy), StudentMobileView connect bằng callback của HS (khác
-  // instance này) nên hostMessageListener vẫn bắn riêng như thiết kế gốc.
-  const hostDispatchRef = useRef<((msg: CloudMessage) => void) | null>(null);
-  if (!hostDispatchRef.current) {
-    hostDispatchRef.current = (msg: CloudMessage) => handleHostIncomingMessageRef.current(msg);
-  }
 
   // Connect cloud continuously when Teacher is in Setup, Host Arena, or testing Student mode (Thử HS) so students never disconnect
   useEffect(() => {
@@ -2746,7 +1991,7 @@ export const App: React.FC = () => {
       return;
     }
 
-    CloudNetwork.setHostMessageListener(hostDispatchRef.current);
+    CloudNetwork.setHostMessageListener((msg) => handleHostIncomingMessageRef.current(msg));
 
     // Đợt 8 (4C): phía HOST là phía duy nhất quyết định broker (công bố broker epoch)
     // và ký lệnh điều khiển bằng KHOÁ PHÒNG của phòng này (sinh 1 lần, lưu theo phòng;
@@ -2757,7 +2002,7 @@ export const App: React.FC = () => {
     if (view !== 'STUDENT_MOBILE') {
       CloudNetwork.connect(
         activeRoomId,
-        hostDispatchRef.current,
+        (msg) => handleHostIncomingMessageRef.current(msg),
         () => {
           broadcastHeartbeatRef.current(matchStateRef.current, quizListRef.current, activeRoomId);
         }
@@ -2876,11 +2121,6 @@ export const App: React.FC = () => {
           onNewSession={handleCreateNewSession}
           onResetClass={handleResetCurrentClass}
           onOpenCoffeeModal={() => setShowCoffeeModal(true)}
-          deckSaveNotice={deckSaveNotice}
-          onDismissDeckNotice={() => setDeckSaveNotice(null)}
-          onStorageError={(msg) =>
-            setDeckSaveNotice({ kind: 'warning', text: msg })
-          }
         />
       )}
 
@@ -2900,7 +2140,6 @@ export const App: React.FC = () => {
           onOpenNationalDossier={() => setShowNationalDossier(true)}
           onNewSession={handleCreateNewSession}
           onResetClass={handleResetCurrentClass}
-          authoritativePostMatchXp={authoritativePostMatchXp}
         />
       )}
 
@@ -2942,9 +2181,7 @@ export const App: React.FC = () => {
         matchSettings={matchSettings}
         activeQuizList={quizList}
         onApplyBackup={handleApplyBackup}
-        deckUpdatedAt={visibleUpdatedAtMap(deckSnapshotRef.current)}
         initialTab={cloudSyncInitialTab}
-        autoSyncNote={legacyAutoSyncNote}
       />
 
       {/* Hộp Thoại Popup Mời Thầy Khải Ly Cà Phê (Chỉ hiện ở màn hình cài đặt) */}

@@ -21,9 +21,7 @@ import { MathRenderer } from '../utils/katexHelper';
 import { readFileAsText } from '../utils/fileText';
 import { getOrCreateRoomKey } from '../utils/commandSign';
 import { docxToHtml } from '../utils/docxImport';
-import { getCachedImage, resolveImagesInHtml } from '../utils/imageStore';
 import { CloudNetwork, getStudentShareBaseUrl } from '../services/network';
-import { useLicenseGate } from './LicenseGate';
 
 // Đợt 7 (1.3): phương án / ý Đ-S / đáp án ngắn có chứa công thức hoặc media thì
 // hiện thêm dòng xem trước qua MathRenderer trong bảng kiểm tra (giống điều
@@ -69,11 +67,6 @@ interface Props {
   onNewSession?: (customRoomId?: string) => void;
   onResetClass?: () => void;
   onOpenCoffeeModal?: () => void;
-  // 💾 KHO ĐỀ BỀN (18/11/2026): thông báo trạng thái lưu kho đề từ App —
-  // MỌI lỗi ghi lưu trữ đều hiện ở đây, không nuốt im lặng.
-  deckSaveNotice?: { kind: 'success' | 'warning' | 'error' | 'info'; text: string } | null;
-  onDismissDeckNotice?: () => void;
-  onStorageError?: (message: string) => void;
 }
 
 export const TeacherSetupView: React.FC<Props> = ({
@@ -106,15 +99,8 @@ export const TeacherSetupView: React.FC<Props> = ({
   connectedPlayers = [],
   onNewSession,
   onResetClass,
-  onOpenCoffeeModal,
-  deckSaveNotice,
-  onDismissDeckNotice,
-  onStorageError
+  onOpenCoffeeModal
 }) => {
-  // Bản quyền (17/11/2026): cửa đăng ký kích hoạt cho 2 nút Thêm Đề Mới /
-  // Lưu Đề Này + Admin 2 khoá + Quản lý máy — logic ở utils/license.ts.
-  const license = useLicenseGate();
-
   // 3 Khung Dạng Thức Chia Sẵn Riêng Biệt (Chuẩn THPT 2018)
   const mcEditorRef = useRef<HTMLDivElement>(null);
   const tfEditorRef = useRef<HTMLDivElement>(null);
@@ -285,15 +271,7 @@ export const TeacherSetupView: React.FC<Props> = ({
     setLivePreviewItems(items);
     try {
       localStorage.setItem('custom_Active_Quiz_V31', JSON.stringify(items));
-    } catch (e: any) {
-      // 💾 KHÔNG NUỐT LỖI (18/11/2026): hết quota ở bộ nhớ đệm câu đang chơi
-      // phải báo cho giáo viên biết (trước đây nuốt im lặng như vụ mất đề).
-      if (onStorageError) {
-        onStorageError(
-          `⚠️ Không ghi được danh sách câu đang chơi vào bộ nhớ đệm của trình duyệt (${e?.message || 'hết quota'}) — bấm "💾 Lưu Đề Này" để ghi bền vào kho đề trước khi tải lại trang.`
-        );
-      }
-    }
+    } catch {}
     if (items.length > 0 && onSyncQuizLive) {
       onSyncQuizLive(items);
     }
@@ -427,32 +405,6 @@ export const TeacherSetupView: React.FC<Props> = ({
       });
   };
 
-  // Gạch chân THẬT của một phương án/mệnh đề: đoạn <u>...</u> phải chứa ít nhất một
-  // chữ cái hoặc chữ số. Gạch chân chỉ rơi vào dấu câu (VD: chữ "D" và dấu "." bị
-  // tách run trong Word, dấu "." mang gạch chân) KHÔNG tính là đánh dấu đáp án —
-  // khớp quy tắc tầng parse trong extractNormalizedLines (ca CN11-78, 18/11/2026).
-  const hasRealUnderlineMark = (html: string): boolean => {
-    const s = html || '';
-    if (!/<\/?u>/i.test(s)) return false;
-    const textOf = (x: string) => x.replace(/<[^>]+>/g, '');
-    const hasWordChar = (x: string) => /[A-Za-z0-9À-ỹ]/.test(x);
-    // Đoạn gạch chân trọn vẹn: phải chứa chữ/số mới tính là đánh dấu đáp án.
-    const segs = s.match(/<u>[\s\S]*?<\/u>/gi) || [];
-    if (segs.some(seg => hasWordChar(textOf(seg)))) return true;
-    // Thẻ gạch chân bị cắt ngang ngay tại điểm tách nhãn/thân (Word gạch chân cả
-    // dòng phương án, bộ lọc tách nhãn ra trước): <u> mở chưa đóng -> gạch chân
-    // kéo dài tới cuối chuỗi; </u> đóng lẻ -> gạch chân bắt đầu từ đầu chuỗi.
-    const openIdx = s.search(/<u>/i);
-    const closeIdx = s.search(/<\/u>/i);
-    if (openIdx >= 0 && (closeIdx < 0 || closeIdx < openIdx)) {
-      if (hasWordChar(textOf(s.slice(openIdx + 3)))) return true;
-    }
-    if (closeIdx >= 0 && (openIdx < 0 || openIdx > closeIdx)) {
-      if (hasWordChar(textOf(s.slice(0, closeIdx)))) return true;
-    }
-    return false;
-  };
-
   // 1. BỘ LỌC CHO KHUNG 1: TRẮC NGHIỆM 4 PHƯƠNG ÁN (A, B, C, D)
   const cleanKhung1HTML = (htmlInput: string, textInput: string, startNumber: number = 1): string => {
     const { cleanedText: content, restoreProtectedTags } = preparePasteCleanContent(htmlInput, textInput, true);
@@ -461,17 +413,8 @@ export const TeacherSetupView: React.FC<Props> = ({
 
     questionBlocks.forEach(block => {
       // Regex quét thông minh: Bóc tách A., B., C., D. dù bị dính liền trên 1 hàng ngang hoặc bọc trong thẻ <u>A.</u>
-      // Chấp nhận cả trường hợp thẻ <u> chen GIỮA chữ cái và dấu chấm (Word tách run:
-      // "D" + "." gạch chân -> "D<u>.</u>") — trước đây ca này làm mất ranh giới phương án.
-      const optRegex = /(?:^|[\s\t\n])((?:<u>\s*)?[A-D](?:\s*<\/?u>\s*)?[\.\:\)]+(?:\s*<\/u>)?)\s*([\s\S]*?)(?=(?:[\s\t\n]+(?:<u>\s*)?[A-D](?:\s*<\/?u>\s*)?[\.\:\)]|$))/g;
-      const firstOptIndex = block.search(/(?:^|[\s\t\n])(?:<u>\s*)?A(?:\s*<\/?u>\s*)?[\.\:\)]/);
-
-      // BỎ khối không chứa nhãn phương án nào (đầu đề "PHẦN I...", dòng hướng dẫn
-      // "Từ Câu 1 đến Câu 66, hãy chọn..."): trước đây các khối này bịa thành một
-      // câu hỏi với 4 phương án RỖNG, sinh dòng nhãn rời "A."/"B."... làm tầng parse
-      // nuốt mất tiêu đề câu thật kế tiếp (ca CN11-78, 18/11/2026). Khối có bảng/
-      // hình (token media) thì giữ nguyên hành vi cũ.
-      if (firstOptIndex === -1 && !/@@MEDIA_TAG_\d+@@/.test(block)) return;
+      const optRegex = /(?:^|[\s\t\n])((?:<u>\s*)?[A-D](?:\s*<\/u>)?[\.\:\)]+(?:\s*<\/u>)?)\s*([\s\S]*?)(?=(?:[\s\t\n]+(?:<u>\s*)?[A-D](?:\s*<\/u>)?[\.\:\)]|$))/g;
+      const firstOptIndex = block.search(/(?:^|[\s\t\n])(?:<u>\s*)?A(?:\s*<\/u>)?[\.\:\)]/);
 
       let title = '';
       const opts: Record<'A' | 'B' | 'C' | 'D', { text: string; isUnderlined: boolean }> = {
@@ -492,7 +435,7 @@ export const TeacherSetupView: React.FC<Props> = ({
           const keyMatch = rawPrefix.replace(/<\/?u>/gi, '').match(/[A-D]/i);
           if (keyMatch) {
             const key = keyMatch[0].toUpperCase() as 'A' | 'B' | 'C' | 'D';
-            const hasUnderline = hasRealUnderlineMark(rawPrefix) || hasRealUnderlineMark(rawBody);
+            const hasUnderline = /<u>/i.test(rawPrefix) || /<u>/i.test(rawBody);
             const cleanOptText = stripWordStyleGarbage(rawBody.replace(/<\/?u>/gi, ''))
               .replace(/([a-zA-ZÀ-ỹ0-9\)\]])\s+"(?=\s+[a-zA-ZÀ-ỹ0-9\(\[])/g, '$1 ➔')
               .trim();
@@ -521,9 +464,6 @@ export const TeacherSetupView: React.FC<Props> = ({
         k => opts[k].text.length > 0 && !/^[A-D]\.?$/i.test(opts[k].text)
       ).length;
       if (!title && validOptCount === 0) return;
-      // Khối có nhãn nhưng cả 4 thân phương án đều rỗng -> bỏ, tránh sinh dòng nhãn
-      // rời làm lệch parse (cùng họ lỗi với khối đầu đề ở trên).
-      if (validOptCount === 0 && !/@@MEDIA_TAG_\d+@@/.test(block)) return;
       if (/^(?:Normal\s+0|false\s+false|table\.MsoNormalTable|Style\s+Definitions)/i.test(title) && validOptCount === 0) {
         return;
       }
@@ -554,14 +494,8 @@ export const TeacherSetupView: React.FC<Props> = ({
     const finalQuestions: string[] = [];
 
     questionBlocks.forEach(block => {
-      // Chấp nhận thẻ <u> chen giữa chữ cái và dấu ")" / "." (Word tách run), như Khung 1.
-      const subRegex = /(?:^|[\s\t\n])((?:<u>\s*)?[a-d](?:\s*<\/?u>\s*)?[\)\.\:]+(?:\s*<\/u>)?)\s*([\s\S]*?)(?=(?:[\s\t\n]+(?:<u>\s*)?[a-d](?:\s*<\/?u>\s*)?[\)\.\:]|$))/g;
-      const firstSubIndex = block.search(/(?:^|[\s\t\n])(?:<u>\s*)?a(?:\s*<\/?u>\s*)?[\)\.\:]/);
-
-      // BỎ khối không chứa nhãn mệnh đề nào (đầu đề "PHẦN II...", dòng hướng dẫn
-      // "Từ Câu 67 đến Câu 70...") — cùng họ lỗi đầu đề như Khung 1 (ca CN11-78:
-      // khối rác này làm Câu 67 bị nuốt tiêu đề và 3 mệnh đề thành chữ giữ chỗ).
-      if (firstSubIndex === -1 && !/@@MEDIA_TAG_\d+@@/.test(block)) return;
+      const subRegex = /(?:^|[\s\t\n])((?:<u>\s*)?[a-d](?:\s*<\/u>)?[\)\.\:]+(?:\s*<\/u>)?)\s*([\s\S]*?)(?=(?:[\s\t\n]+(?:<u>\s*)?[a-d](?:\s*<\/u>)?[\)\.\:]|$))/g;
+      const firstSubIndex = block.search(/(?:^|[\s\t\n])(?:<u>\s*)?a(?:\s*<\/u>)?[\)\.\:]/);
 
       let title = '';
       const items: Record<'a' | 'b' | 'c' | 'd', { text: string; isUnderlined: boolean }> = {
@@ -584,7 +518,7 @@ export const TeacherSetupView: React.FC<Props> = ({
             const key = keyMatch[0].toLowerCase() as 'a' | 'b' | 'c' | 'd';
             const hasExplicitFalse = /\(\s*(?:Sai|S|False)\s*\)\s*$/i.test(rawBody);
             const hasExplicitTrue = /\(\s*(?:Đúng|Đ|True)\s*\)\s*$/i.test(rawBody);
-            const hasUnderline = !hasExplicitFalse && (hasRealUnderlineMark(rawPrefix) || hasRealUnderlineMark(rawBody) || hasExplicitTrue);
+            const hasUnderline = !hasExplicitFalse && (/<u>/i.test(rawPrefix) || /<u>/i.test(rawBody) || hasExplicitTrue);
             const cleanItemText = stripWordStyleGarbage(rawBody.replace(/<\/?u>/gi, ''))
               .replace(/([a-zA-ZÀ-ỹ0-9\)\]])\s+"(?=\s+[a-zA-ZÀ-ỹ0-9\(\[])/g, '$1 ➔')
               .trim();
@@ -609,8 +543,6 @@ export const TeacherSetupView: React.FC<Props> = ({
 
       const validItemCount = (['a', 'b', 'c', 'd'] as const).filter(k => items[k].text.length > 0).length;
       if (!title && validItemCount === 0) return;
-      // Khối có nhãn nhưng cả 4 mệnh đề đều rỗng -> bỏ (tránh dòng nhãn rời làm lệch parse).
-      if (validItemCount === 0 && !/@@MEDIA_TAG_\d+@@/.test(block)) return;
 
       const qNum = startNumber + finalQuestions.length;
       let qHTML = `<div><b>Câu ${qNum}:</b> ${restoreProtectedTags(title)}</div>`;
@@ -797,12 +729,7 @@ export const TeacherSetupView: React.FC<Props> = ({
   useEffect(() => {
     if (subjectsDB[currentSubjectKey] && lastLoadedSubjectKeyRef.current !== currentSubjectKey) {
       lastLoadedSubjectKeyRef.current = currentSubjectKey;
-      // 🖼️ Kho đề lưu dạng tham chiếu imgref:<hash> — nhúng lại ảnh thật
-      // trước khi parse để 3 khung soạn thảo làm việc với ảnh thật như cũ
-      // (khi lưu, saveSubjects ở App sẽ tách hình trở lại kho hình riêng).
-      const parsed = parseHTMLToQuiz(
-        resolveImagesInHtml(subjectsDB[currentSubjectKey].html, getCachedImage).html
-      );
+      const parsed = parseHTMLToQuiz(subjectsDB[currentSubjectKey].html);
       populate3BoxesFromItems(parsed);
     }
   }, [currentSubjectKey, subjectsDB]);
@@ -1339,69 +1266,6 @@ export const TeacherSetupView: React.FC<Props> = ({
   return (
     <main id="teacher-view">
       <div className="setup-box" style={{ marginBottom: '64px' }}>
-        {/* 💾 Banner trạng thái KHO ĐỀ BỀN (18/11/2026): kết quả lưu/hợp
-            nhất/khôi phục kho đề + mọi lỗi ghi lưu trữ hiện ở đây. */}
-        {deckSaveNotice && (
-          <div
-            role="status"
-            style={{
-              display: 'flex',
-              alignItems: 'flex-start',
-              gap: '10px',
-              marginBottom: '12px',
-              padding: '10px 12px',
-              borderRadius: '10px',
-              fontSize: '13px',
-              fontWeight: 700,
-              lineHeight: 1.45,
-              border: '1.5px solid',
-              background:
-                deckSaveNotice.kind === 'error'
-                  ? '#fef2f2'
-                  : deckSaveNotice.kind === 'warning'
-                    ? '#fffbeb'
-                    : deckSaveNotice.kind === 'success'
-                      ? '#f0fdf4'
-                      : '#eff6ff',
-              borderColor:
-                deckSaveNotice.kind === 'error'
-                  ? '#ef4444'
-                  : deckSaveNotice.kind === 'warning'
-                    ? '#f59e0b'
-                    : deckSaveNotice.kind === 'success'
-                      ? '#22c55e'
-                      : '#3b82f6',
-              color:
-                deckSaveNotice.kind === 'error'
-                  ? '#991b1b'
-                  : deckSaveNotice.kind === 'warning'
-                    ? '#92400e'
-                    : deckSaveNotice.kind === 'success'
-                      ? '#166534'
-                      : '#1e40af'
-            }}
-          >
-            <span style={{ flex: 1 }}>{deckSaveNotice.text}</span>
-            {onDismissDeckNotice && (
-              <button
-                type="button"
-                onClick={onDismissDeckNotice}
-                aria-label="Đóng thông báo lưu kho đề"
-                style={{
-                  background: 'transparent',
-                  border: 'none',
-                  cursor: 'pointer',
-                  fontSize: '15px',
-                  fontWeight: 900,
-                  color: 'inherit',
-                  padding: '0 2px'
-                }}
-              >
-                ✖
-              </button>
-            )}
-          </div>
-        )}
         {/* Top Header */}
         <div className="flex-between" style={{ marginBottom: '14px' }}>
           <h2 style={{ margin: 0, fontSize: '18px', fontWeight: 900, color: '#1e293b' }}>
@@ -1531,11 +1395,10 @@ export const TeacherSetupView: React.FC<Props> = ({
         <section
           style={{
             margin: '10px 0',
-            padding: '14px 16px',
-            background: 'linear-gradient(90deg, #26206b, #111c33)',
-            borderRadius: '14px',
-            border: '2.5px solid #818cf8',
-            boxShadow: '0 0 0 3px rgba(99, 102, 241, 0.25), 0 0 22px rgba(99, 102, 241, 0.45), 0 6px 18px rgba(0, 0, 0, 0.35)',
+            padding: '10px 14px',
+            background: 'linear-gradient(90deg, #1e1b4b, #0f172a)',
+            borderRadius: '12px',
+            border: '2px solid #6366f1',
             color: '#ffffff',
             display: 'flex',
             flexWrap: 'wrap',
@@ -1546,13 +1409,11 @@ export const TeacherSetupView: React.FC<Props> = ({
           aria-label="Cài đặt thông số trận đấu"
         >
           <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-            <span style={{ fontSize: '15px', fontWeight: 900, color: '#fef08a', textShadow: '0 0 10px rgba(254, 240, 138, 0.55)' }}>⚙️ Cấu Hình Thông Số:</span>
+            <span style={{ fontSize: '13px', fontWeight: 900, color: '#fef08a' }}>⚙️ Cấu Hình Thông Số:</span>
           </div>
 
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '10px', width: '100%' }}>
-            {/* HÀNG 1: Sĩ số + Tối đa 3D + Admin + Quản lý máy — một hàng ngang duy nhất (nowrap trên máy tính, wrap khi màn hẹp) */}
-            <div className="kc-settings-row">
-            <label style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '12.5px', fontWeight: 800, whiteSpace: 'nowrap', padding: '8px 10px', borderRadius: '10px', background: 'rgba(2, 132, 199, 0.16)', border: '1.5px solid rgba(56, 189, 248, 0.55)' }}>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '12px', alignItems: 'center' }}>
+            <label style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '12.5px', fontWeight: 800 }}>
               👥 Sĩ số phòng:
               <input
                 type="number"
@@ -1560,11 +1421,11 @@ export const TeacherSetupView: React.FC<Props> = ({
                 max={1000}
                 value={matchSettings.roomCapacity}
                 onChange={e => onUpdateSettings({ ...matchSettings, roomCapacity: Math.max(2, parseInt(e.target.value) || 200) })}
-                style={{ width: '65px', padding: '7px 6px', borderRadius: '6px', border: '1px solid #94a3b8', background: '#090d16', color: '#38bdf8', fontWeight: 900, fontSize: '13.5px', textAlign: 'center' }}
+                style={{ width: '65px', padding: '4px 6px', borderRadius: '6px', border: '1px solid #94a3b8', background: '#090d16', color: '#38bdf8', fontWeight: 900, textAlign: 'center' }}
               />
             </label>
 
-            <label style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '12.5px', fontWeight: 800, whiteSpace: 'nowrap', padding: '8px 10px', borderRadius: '10px', background: 'rgba(2, 132, 199, 0.16)', border: '1.5px solid rgba(56, 189, 248, 0.55)' }}>
+            <label style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '12.5px', fontWeight: 800 }}>
               🎮 Tối đa 3D trên sân:
               <input
                 type="number"
@@ -1572,121 +1433,62 @@ export const TeacherSetupView: React.FC<Props> = ({
                 max={10}
                 value={matchSettings.max3DRenderCount}
                 onChange={e => onUpdateSettings({ ...matchSettings, max3DRenderCount: Math.min(10, Math.max(2, parseInt(e.target.value) || 10)) })}
-                style={{ width: '60px', padding: '7px 6px', borderRadius: '6px', border: '1px solid #94a3b8', background: '#090d16', color: '#4ade80', fontWeight: 900, fontSize: '13.5px', textAlign: 'center' }}
+                style={{ width: '60px', padding: '4px 6px', borderRadius: '6px', border: '1px solid #94a3b8', background: '#090d16', color: '#4ade80', fontWeight: 900, textAlign: 'center' }}
               />
             </label>
 
-            <button
-              type="button"
-              onClick={license.openAdmin}
-              title={license.isAdmin ? 'Đang ở chế độ Admin — bấm để thoát' : 'Mở chế độ Admin (2 khoá: mã chủ + mã Admin của thầy)'}
-              style={{
-                padding: '10px 14px', minHeight: '42px', borderRadius: '10px', cursor: 'pointer', whiteSpace: 'nowrap',
-                border: '1.5px solid #f59e0b', background: license.isAdmin ? '#f59e0b' : '#090d16',
-                color: license.isAdmin ? '#1c1440' : '#fbbf24', fontWeight: 900, fontSize: '14.5px'
-              }}
-            >
-              {license.isAdmin ? '👑 Admin đang mở' : '🔑 Admin'}
-            </button>
-
-            {license.isAdmin && (
-              <button
-                type="button"
-                onClick={license.openMachines}
-                title="Xem danh sách máy đã đăng ký kích hoạt, khoá lại / mở lại từng máy"
-                style={{
-                  padding: '10px 14px', minHeight: '42px', borderRadius: '10px', cursor: 'pointer', whiteSpace: 'nowrap',
-                  border: '1.5px solid rgba(245, 158, 11, 0.6)', background: 'rgba(245, 158, 11, 0.14)',
-                  color: '#fcd34d', fontWeight: 900, fontSize: '14.5px'
-                }}
-              >
-                🔐 Quản lý máy
-              </button>
-            )}
-            </div>
-
-            {/* HÀNG 2: Phần 1 + Phần 2 + Phần 3 (mỗi phần một cụm màu riêng, nhãn + ô giây phóng to) + Máu Boss */}
-            <div className="kc-settings-row">
-            <label style={{ display: 'flex', flexDirection: 'column', gap: '8px', padding: '10px 12px', borderRadius: '10px', background: 'rgba(2, 132, 199, 0.14)', border: '1.5px solid rgba(56, 189, 248, 0.55)' }}>
-              <span style={{ fontSize: '14.5px', fontWeight: 800, whiteSpace: 'nowrap' }}>⏱️ Phần 1 – Trắc nghiệm:</span>
-              <span style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                <input
-                  type="number"
-                  min={5}
-                  max={300}
-                  value={matchSettings.questionDurationSec}
-                  onChange={e => onUpdateSettings({ ...matchSettings, questionDurationSec: Math.max(5, parseInt(e.target.value) || 30) })}
-                  style={{ width: '76px', height: '42px', padding: '0 6px', borderRadius: '8px', border: '1px solid #94a3b8', background: '#090d16', color: '#38bdf8', fontWeight: 900, fontSize: '15px', textAlign: 'center' }}
-                />
-                <span style={{ color: '#94a3b8', fontSize: '12.5px' }}>giây/câu</span>
-              </span>
+            <label style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '12.5px', fontWeight: 800 }}>
+              ⏱️ Phần 1 – Trắc nghiệm:
+              <input
+                type="number"
+                min={5}
+                max={300}
+                value={matchSettings.questionDurationSec}
+                onChange={e => onUpdateSettings({ ...matchSettings, questionDurationSec: Math.max(5, parseInt(e.target.value) || 30) })}
+                style={{ width: '60px', padding: '4px 6px', borderRadius: '6px', border: '1px solid #94a3b8', background: '#090d16', color: '#f59e0b', fontWeight: 900, textAlign: 'center' }}
+              />
+              <span style={{ color: '#94a3b8', fontSize: '11.5px' }}>giây/câu</span>
             </label>
 
-            <label style={{ display: 'flex', flexDirection: 'column', gap: '8px', padding: '10px 12px', borderRadius: '10px', background: 'rgba(22, 163, 74, 0.14)', border: '1.5px solid rgba(74, 222, 128, 0.5)' }}>
-              <span style={{ fontSize: '14.5px', fontWeight: 800, whiteSpace: 'nowrap' }}>⏱️ Phần 2 – Đúng/Sai:</span>
-              <span style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                <input
-                  type="number"
-                  min={5}
-                  max={300}
-                  value={matchSettings.questionDurationTfSec ?? 60}
-                  onChange={e => onUpdateSettings({ ...matchSettings, questionDurationTfSec: Math.max(5, parseInt(e.target.value) || 60) })}
-                  style={{ width: '76px', height: '42px', padding: '0 6px', borderRadius: '8px', border: '1px solid #94a3b8', background: '#090d16', color: '#4ade80', fontWeight: 900, fontSize: '15px', textAlign: 'center' }}
-                />
-                <span style={{ color: '#94a3b8', fontSize: '12.5px' }}>giây/câu</span>
-              </span>
+            <label style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '12.5px', fontWeight: 800 }}>
+              ⏱️ Phần 2 – Đúng/Sai:
+              <input
+                type="number"
+                min={5}
+                max={300}
+                value={matchSettings.questionDurationTfSec ?? 60}
+                onChange={e => onUpdateSettings({ ...matchSettings, questionDurationTfSec: Math.max(5, parseInt(e.target.value) || 60) })}
+                style={{ width: '60px', padding: '4px 6px', borderRadius: '6px', border: '1px solid #94a3b8', background: '#090d16', color: '#c4b5fd', fontWeight: 900, textAlign: 'center' }}
+              />
+              <span style={{ color: '#94a3b8', fontSize: '11.5px' }}>giây/câu</span>
             </label>
 
-            <label style={{ display: 'flex', flexDirection: 'column', gap: '8px', padding: '10px 12px', borderRadius: '10px', background: 'rgba(124, 58, 237, 0.16)', border: '1.5px solid rgba(167, 139, 250, 0.55)' }}>
-              <span style={{ fontSize: '14.5px', fontWeight: 800, whiteSpace: 'nowrap' }}>⏱️ Phần 3 – Trả lời ngắn:</span>
-              <span style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                <input
-                  type="number"
-                  min={5}
-                  max={300}
-                  value={matchSettings.questionDurationSaSec ?? 60}
-                  onChange={e => onUpdateSettings({ ...matchSettings, questionDurationSaSec: Math.max(5, parseInt(e.target.value) || 60) })}
-                  style={{ width: '76px', height: '42px', padding: '0 6px', borderRadius: '8px', border: '1px solid #94a3b8', background: '#090d16', color: '#c4b5fd', fontWeight: 900, fontSize: '15px', textAlign: 'center' }}
-                />
-                <span style={{ color: '#94a3b8', fontSize: '12.5px' }}>giây/câu</span>
-              </span>
+            <label style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '12.5px', fontWeight: 800 }}>
+              ⏱️ Phần 3 – Trả lời ngắn:
+              <input
+                type="number"
+                min={5}
+                max={300}
+                value={matchSettings.questionDurationSaSec ?? 60}
+                onChange={e => onUpdateSettings({ ...matchSettings, questionDurationSaSec: Math.max(5, parseInt(e.target.value) || 60) })}
+                style={{ width: '60px', padding: '4px 6px', borderRadius: '6px', border: '1px solid #94a3b8', background: '#090d16', color: '#6ee7b7', fontWeight: 900, textAlign: 'center' }}
+              />
+              <span style={{ color: '#94a3b8', fontSize: '11.5px' }}>giây/câu</span>
             </label>
 
-            {/* Cụm ĐỎ/HỒNG: máu Boss (giữ nguyên như trước, chỉ nới max + bề rộng ô cho mặc định mới 10.000) */}
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '10px', alignItems: 'center', padding: '8px 10px', borderRadius: '10px', background: 'rgba(225, 29, 72, 0.14)', border: '1.5px solid rgba(251, 113, 133, 0.55)' }}>
             <label style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '12.5px', fontWeight: 800 }}>
               🐉 Máu Quái vật Boss:
               <input
                 type="number"
                 min={200}
-                max={100000}
+                max={5000}
                 step={100}
                 value={matchSettings.bossMaxHP}
-                onChange={e => onUpdateSettings({ ...matchSettings, bossMaxHP: Math.max(200, parseInt(e.target.value) || 10000) })}
-                style={{ width: '84px', padding: '7px 6px', borderRadius: '6px', border: '1px solid #94a3b8', background: '#090d16', color: '#f87171', fontWeight: 900, fontSize: '13.5px', textAlign: 'center' }}
+                onChange={e => onUpdateSettings({ ...matchSettings, bossMaxHP: Math.max(200, parseInt(e.target.value) || 1000) })}
+                style={{ width: '70px', padding: '4px 6px', borderRadius: '6px', border: '1px solid #94a3b8', background: '#090d16', color: '#f87171', fontWeight: 900, textAlign: 'center' }}
               />
               <span style={{ color: '#94a3b8', fontSize: '11.5px' }}>HP</span>
             </label>
-            </div>
-            </div>
-          </div>
-          {/* HÀNG 3: 🛡️ Chống AI ngoài — luật xử lý là LUẬT CỨNG (câu dính vi phạm tính sai ngay, không khoá máy) nên mục này chỉ còn công tắc toàn màn hình */}
-          <div className="kc-settings-row">
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '10px', alignItems: 'center', padding: '10px 12px', borderRadius: '10px', background: 'rgba(239, 68, 68, 0.12)', border: '1.5px solid rgba(248, 113, 113, 0.55)' }}>
-              <span style={{ fontSize: '14.5px', fontWeight: 800, whiteSpace: 'nowrap' }}>🛡️ Chống AI ngoài:</span>
-              <label style={{ display: 'flex', alignItems: 'center', gap: '7px', fontSize: '13px', fontWeight: 700, color: '#e2e8f0', cursor: 'pointer' }}>
-                <input
-                  type="checkbox"
-                  checked={matchSettings.antiAiRequireFullscreen !== false}
-                  onChange={e => onUpdateSettings({ ...matchSettings, antiAiRequireFullscreen: e.target.checked })}
-                  style={{ width: '19px', height: '19px', accentColor: '#ef4444', cursor: 'pointer' }}
-                />
-                🔲 Bắt buộc toàn màn hình (Android/Chrome)
-              </label>
-              <span style={{ width: '100%', color: '#94a3b8', fontSize: '11.5px', fontWeight: 600 }}>
-                Luật cứng: đang làm bài mà vi phạm quy chế (rời màn hình, thoát toàn màn hình, chia đôi màn hình, mất tiêu điểm nghi dùng trợ lý giọng nói...) quá 1 giây khi câu hỏi đang mở là câu đó TÍNH SAI NGAY và ghi nhận 🚪 — học sinh vẫn chơi tiếp bình thường, không khoá máy ở bất kỳ số lần nào. Câu hỏi mở ra trong lúc đang vi phạm cũng tính sai. iPhone không hỗ trợ toàn màn hình nên tự bỏ qua mục toàn màn hình.
-              </span>
-            </div>
           </div>
         </section>
 
@@ -1813,30 +1615,37 @@ export const TeacherSetupView: React.FC<Props> = ({
             </div>
 
             {/* Hàng 2: Các công cụ soạn & lưu đề chuẩn xác, không bị lặp lại */}
-            <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'stretch' }}>
+            <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' }}>
               <button
                 type="button"
-                className="btn-action-sm kc-row-btn kc-cta-save"
+                className="btn-action-sm"
                 style={{
+                  height: '34px',
+                  background: 'linear-gradient(135deg, #0284c7 0%, #2563eb 100%)',
+                  borderColor: '#93c5fd',
                   color: '#ffffff',
                   fontWeight: 900,
-                  fontSize: '13px'
+                  fontSize: '13px',
+                  padding: '0 14px',
+                  boxShadow: '0 2px 8px rgba(2, 132, 199, 0.35)'
                 }}
-                onClick={() => license.guardAction(handleSaveToSubject)}
-                title="Lưu toàn bộ câu hỏi của 3 phần vào môn học này (cần đăng ký kích hoạt 1 lần)"
+                onClick={handleSaveToSubject}
+                title="Lưu toàn bộ câu hỏi của 3 phần vào môn học này"
               >
-                💾 Lưu Đề Này
+                💾 Lưu Đề Vào Môn Này
               </button>
 
               <button
                 type="button"
-                className="btn-action-sm kc-row-btn"
+                className="btn-action-sm"
                 style={{
+                  height: '34px',
                   background: 'linear-gradient(135deg, #4f46e5 0%, #4338ca 100%)',
                   borderColor: '#a5b4fc',
                   color: '#ffffff',
                   fontWeight: 900,
                   fontSize: '13px',
+                  padding: '0 14px',
                   boxShadow: '0 2px 8px rgba(79, 70, 229, 0.35)'
                 }}
                 onClick={handleShuffleByPartOrder}
@@ -1849,8 +1658,9 @@ export const TeacherSetupView: React.FC<Props> = ({
 
               <button
                 type="button"
-                className="btn-action-sm kc-row-btn"
+                className="btn-action-sm"
                 style={{
+                  height: '40px',
                   background: 'linear-gradient(135deg, #f59e0b 0%, #ea580c 100%)',
                   borderColor: '#fde68a',
                   borderWidth: '2px',
@@ -1858,6 +1668,7 @@ export const TeacherSetupView: React.FC<Props> = ({
                   fontWeight: 900,
                   fontSize: '14.5px',
                   letterSpacing: '0.3px',
+                  padding: '0 20px',
                   boxShadow:
                     '0 4px 16px rgba(234, 88, 12, 0.5), 0 0 0 2px rgba(251, 191, 36, 0.55)',
                   textShadow: '0 1px 2px rgba(0, 0, 0, 0.35)'
@@ -1870,28 +1681,34 @@ export const TeacherSetupView: React.FC<Props> = ({
 
               <button
                 type="button"
-                className="btn-action-sm kc-row-btn kc-cta-add"
+                className="btn-action-sm"
                 style={{
-                  color: '#ffffff',
+                  height: '34px',
+                  background: '#dcfce7',
+                  borderColor: '#86efac',
+                  color: '#166534',
                   fontWeight: 900,
-                  fontSize: '13px'
+                  fontSize: '13px',
+                  padding: '0 12px'
                 }}
-                onClick={() => license.guardAction(onAddSubject)}
-                title="Thêm môn học mới vào hệ thống (cần đăng ký kích hoạt 1 lần)"
+                onClick={onAddSubject}
+                title="Thêm môn học mới vào hệ thống"
               >
-                ➕ Thêm Đề Mới
+                ➕ Thêm Môn Mới
               </button>
 
               {!subjectsDB[currentSubjectKey]?.fixed && (
                 <button
                   type="button"
-                  className="btn-action-sm kc-row-btn"
+                  className="btn-action-sm"
                   style={{
+                    height: '34px',
                     background: '#fee2e2',
                     borderColor: '#fca5a5',
                     color: '#991b1b',
                     fontWeight: 900,
-                    fontSize: '13px'
+                    fontSize: '13px',
+                    padding: '0 12px'
                   }}
                   onClick={onDeleteCurrentSubject}
                   title="Xóa môn học tự thêm này"
@@ -3047,9 +2864,6 @@ export const TeacherSetupView: React.FC<Props> = ({
           </div>
         </div>
       )}
-
-      {/* Bản quyền: modal đăng ký kích hoạt / đăng nhập Admin / quản lý máy */}
-      {license.modals}
 
       {/* Bác Sĩ Bắt Lỗi Đề (Quiz Auditor Modal) */}
 

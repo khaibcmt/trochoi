@@ -2,44 +2,6 @@ import React, { useState } from 'react';
 import { Player, GamePlayType } from '../types';
 import { getConvertedGradeByRank, getTeacherGradebookScore } from '../data/defaultSubjects';
 import { rankNameColor } from '../utils/rankNameColor';
-import { levelFromXp } from '../utils/studentLevel';
-
-/**
- * Cột BIỂU TƯỢNG CẤP riêng trong mỗi hàng BXH (yêu cầu của thầy 17/11):
- * bề rộng CỐ ĐỊNH 54px, icon to 27px + tên cấp nhỏ bên dưới — không bao giờ
- * bị tên học sinh dài chèn ép hay cắt mất. Dùng chung cho cả 2 bảng.
- */
-const LevelBadgeColumn: React.FC<{ xp?: number }> = ({ xp }) => {
-  const lv = levelFromXp(xp || 0);
-  return (
-    <div
-      title={`${lv.name} • ${xp || 0} XP`}
-      style={{
-        width: '54px',
-        flexShrink: 0,
-        display: 'flex',
-        flexDirection: 'column',
-        alignItems: 'center',
-        justifyContent: 'center',
-        gap: '1px'
-      }}
-    >
-      <span style={{ fontSize: '27px', lineHeight: 1.1 }}>{lv.icon}</span>
-      <span
-        style={{
-          fontSize: '9.5px',
-          fontWeight: 800,
-          color: lv.color,
-          textAlign: 'center',
-          lineHeight: 1.15,
-          textShadow: lv.glow ? '0 0 8px rgba(251, 191, 36, 0.9)' : undefined
-        }}
-      >
-        {lv.name}
-      </span>
-    </div>
-  );
-};
 
 interface Props {
   isOpen: boolean;
@@ -50,9 +12,6 @@ interface Props {
   totalQuestions?: number;
   onDownloadCSV: () => void;
   onPrintPDFEvidence?: () => void;
-  /** XP SAU TRẬN theo deviceId — khi modal mở từ màn kết thì cột cấp hiện XP
-   *  MỚI; lúc đang thi không truyền → giữ XP lúc vào phòng. */
-  postMatchXpByDeviceId?: Record<string, number>;
 }
 
 export const Top10LeaderboardModal: React.FC<Props> = ({
@@ -61,27 +20,18 @@ export const Top10LeaderboardModal: React.FC<Props> = ({
   gameType,
   allPlayers,
   activeRoomId,
-  totalQuestions,
+  totalQuestions = 12,
   onDownloadCSV,
-  onPrintPDFEvidence,
-  postMatchXpByDeviceId
+  onPrintPDFEvidence
 }) => {
   const [boardViewMode, setBoardViewMode] = useState<'DUAL' | 'SCORE' | 'CORRECT'>('DUAL');
   // Mặc định hiển thị Top 10 trên màn hình theo yêu cầu, có nút mở rộng xem toàn bộ cả lớp
   const [showAllStudents, setShowAllStudents] = useState<boolean>(false);
   const [copiedClipboard, setCopiedClipboard] = useState<boolean>(false);
 
-  // XP cho cột cấp: ưu tiên XP SAU TRẬN (nếu host gửi xuống) — xem GrandFinale.
-  const dispXp = (p: Player): number => {
-    if (p.deviceId && postMatchXpByDeviceId && typeof postMatchXpByDeviceId[p.deviceId] === 'number') {
-      return postMatchXpByDeviceId[p.deviceId];
-    }
-    return p.xp || 0;
-  };
-
   if (!isOpen) return null;
 
-  const safeTotalQ = Math.max(1, totalQuestions || 1);
+  const safeTotalQ = Math.max(1, totalQuestions || 12);
 
   // 1. BẢNG XẾP HẠNG TRÒ CHƠI (GIỮ NGUYÊN CẤU TRÚC: fastScore, streak, cược, phạt -1000đ khi sai)
   const scoreLeaderboard = [...allPlayers].sort((a, b) => {
@@ -103,8 +53,8 @@ export const Top10LeaderboardModal: React.FC<Props> = ({
   // - Trả về thang điểm 10: Chỉ tính (Số câu đúng / Tổng số câu) * 10 rồi làm tròn 1 chữ số thập phân.
   // - Sắp xếp thực tế từ cao đến thấp để giáo viên ghi trực tiếp vào sổ điểm.
   const correctLeaderboard = [...allPlayers].sort((a, b) => {
-    const scoreA = getTeacherGradebookScore(a.correct || 0, safeTotalQ).grade;
-    const scoreB = getTeacherGradebookScore(b.correct || 0, safeTotalQ).grade;
+    const scoreA = Number((((a.correct || 0) / safeTotalQ) * 10).toFixed(1));
+    const scoreB = Number((((b.correct || 0) / safeTotalQ) * 10).toFixed(1));
     if (scoreB !== scoreA) {
       return scoreB - scoreA;
     }
@@ -165,7 +115,7 @@ export const Top10LeaderboardModal: React.FC<Props> = ({
             🎮 BẢNG 1: BXH TRÒ CHƠI (GIỮ NGUYÊN CẤU TRÚC ĐIỂM THI ĐẤU)
           </div>
           <div style={{ fontSize: '11.5px', color: '#cbd5e1', fontWeight: 700 }}>
-            Tính theo tốc độ, combo chuỗi, cược bản lĩnh • Chọn sai <b style={{ color: '#f87171' }}>trừ -1000đ</b> (câu sai đầu tiên ở An Toàn được lá chắn che điểm 1 lần/trận; Rung Chuông Vàng sai còn mất 1 mạng)
+            Tính theo tốc độ, combo chuỗi, cược bản lĩnh • Chọn sai ở Đua tốc độ & Diệt Boss <b style={{ color: '#f87171' }}>trừ -1000đ</b>
           </div>
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
@@ -188,7 +138,7 @@ export const Top10LeaderboardModal: React.FC<Props> = ({
           Chưa có học sinh tham gia phòng {activeRoomId}
         </div>
       ) : (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', maxHeight: 'min(560px, 56vh)', overflowY: 'auto' }}>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '7px', maxHeight: '480px', overflowY: 'auto' }}>
           {displayedScoreList.map((player, idx) => {
             const rank = idx + 1;
             const badge = getRankBadge(rank);
@@ -203,7 +153,7 @@ export const Top10LeaderboardModal: React.FC<Props> = ({
                   alignItems: 'center',
                   justifyContent: 'space-between',
                   gap: '10px',
-                  padding: '12px 14px',
+                  padding: '9px 12px',
                   borderRadius: '12px',
                   background: rank <= 3
                     ? 'linear-gradient(90deg, rgba(30, 41, 59, 0.96), rgba(51, 65, 85, 0.9))'
@@ -227,9 +177,8 @@ export const Top10LeaderboardModal: React.FC<Props> = ({
                   }}>
                     {badge.medal}
                   </div>
-                  <LevelBadgeColumn xp={dispXp(player)} />
                   <div style={{ minWidth: 0 }}>
-                    <div style={{ fontSize: '15px', fontWeight: 900, color: rankNameColor(rank), whiteSpace: 'normal', wordBreak: 'break-word', lineHeight: 1.3 }}>
+                    <div style={{ fontSize: '14px', fontWeight: 900, color: rankNameColor(rank), whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
                       {player.label}
                     </div>
                     <div style={{ fontSize: '11.5px', color: '#94a3b8', fontWeight: 700, display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
@@ -330,7 +279,7 @@ export const Top10LeaderboardModal: React.FC<Props> = ({
           Chưa có học sinh tham gia phòng {activeRoomId}
         </div>
       ) : (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', maxHeight: 'min(560px, 56vh)', overflowY: 'auto' }}>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '7px', maxHeight: '480px', overflowY: 'auto' }}>
           {displayedCorrectList.map((player, idx) => {
             const rankByCorrect = idx + 1;
             const badge = getRankBadge(rankByCorrect);
@@ -344,7 +293,7 @@ export const Top10LeaderboardModal: React.FC<Props> = ({
                   alignItems: 'center',
                   justifyContent: 'space-between',
                   gap: '10px',
-                  padding: '12px 14px',
+                  padding: '9px 12px',
                   borderRadius: '12px',
                   background: rankByCorrect <= 3
                     ? 'linear-gradient(90deg, rgba(6, 78, 59, 0.75), rgba(15, 23, 42, 0.94))'
@@ -368,9 +317,8 @@ export const Top10LeaderboardModal: React.FC<Props> = ({
                   }}>
                     {badge.medal}
                   </div>
-                  <LevelBadgeColumn xp={dispXp(player)} />
                   <div style={{ minWidth: 0 }}>
-                    <div style={{ fontSize: '15px', fontWeight: 900, color: rankNameColor(rankByCorrect), whiteSpace: 'normal', wordBreak: 'break-word', lineHeight: 1.3 }}>
+                    <div style={{ fontSize: '14px', fontWeight: 900, color: rankNameColor(rankByCorrect), whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
                       {player.label}
                     </div>
                     <div style={{ fontSize: '11.5px', color: '#a7f3d0', fontWeight: 800, display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
@@ -428,7 +376,7 @@ export const Top10LeaderboardModal: React.FC<Props> = ({
         boxShadow: '0 25px 60px rgba(0,0,0,0.85), 0 0 35px rgba(245, 158, 11, 0.35)',
         borderRadius: '24px',
         width: '100%',
-        maxWidth: '1280px',
+        maxWidth: '1160px',
         maxHeight: '92vh',
         display: 'flex',
         flexDirection: 'column',
