@@ -411,6 +411,9 @@ class NetworkService {
   // phòng, HS không đăng ký players/+.
   private client: MqttClient | null = null;
   private secondaryClient: MqttClient | null = null;
+  // Mesh thứ ba (13/12/2026): nối đồng thời broker còn lại (ConnectMQ) để có
+  // thêm một đường MQTT độc lập ngay lập tức, khử trùng _mid như mesh thứ hai.
+  private tertiaryClient: MqttClient | null = null;
   private activeBrokerUrl = '';
   private secondaryBrokerUrl = '';
   private failoverAttempt = 0;
@@ -761,7 +764,7 @@ class NetworkService {
   public getTelemetry(): NetworkTelemetry {
     // Đếm kênh theo trạng thái SỐNG THẬT của từng client (socket .connected), không suy đoán
     const primaryLive = Boolean(this.client && this.client.connected);
-    const secondaryLive = Boolean(this.secondaryClient && this.secondaryClient.connected);
+    const secondaryLive = Boolean((this.secondaryClient && this.secondaryClient.connected) || (this.tertiaryClient && this.tertiaryClient.connected));
     const mqttLive = primaryLive || secondaryLive;
     const httpLive = !this.isStaticHost && this.httpHealthy && this.apiOrigins.length > 0;
     const channels =
@@ -1080,7 +1083,7 @@ class NetworkService {
     if (now - lastAt < 1000) return;
     this.lastChunkResendAtByHash.set(hash, now);
 
-    const activeClients = [this.client, this.secondaryClient].filter(
+    const activeClients = [this.client, this.secondaryClient, this.tertiaryClient].filter(
       (c): c is MqttClient => Boolean(c && c.connected)
     );
     if (activeClients.length === 0) return;
@@ -1207,7 +1210,7 @@ class NetworkService {
   public getStatus(): NetworkConnStatus {
     if (this.isIntentionalDisconnect) return 'DISCONNECTED';
     // Socket MQTT đang sống là bằng chứng kết nối chắc chắn nhất
-    if ((this.client && this.client.connected) || (this.secondaryClient && this.secondaryClient.connected)) {
+    if ((this.client && this.client.connected) || ((this.secondaryClient && this.secondaryClient.connected) || (this.tertiaryClient && this.tertiaryClient.connected))) {
       return 'CONNECTED';
     }
     if (this.relayHealthy && this.relaySource) {
@@ -1310,7 +1313,7 @@ class NetworkService {
     this.consecutiveHttpFailures = 0;
     // Mới bắt đầu nối: chỉ báo CONNECTED khi đã có client thật đang sống, còn lại là RECONNECTING
     const anyClientLive = Boolean(
-      (this.client && this.client.connected) || (this.secondaryClient && this.secondaryClient.connected)
+      (this.client && this.client.connected) || ((this.secondaryClient && this.secondaryClient.connected) || (this.tertiaryClient && this.tertiaryClient.connected))
     );
     this.setStatus(anyClientLive ? 'CONNECTED' : 'RECONNECTING');
 
@@ -1337,6 +1340,7 @@ class NetworkService {
     // đường chết thì đường kia gánh ngay, không có khoảng trống nối lại.
     this.connectSingleBrokerByRoom(cleanRoom, roomChanged);
     this.connectSecondaryMeshBroker(cleanRoom, roomChanged);
+    this.connectTertiaryMeshBroker(cleanRoom, roomChanged);
     this.startFirebaseRelay(cleanRoom);
 
     // 3. Đọc dữ liệu đồng bộ tức thời từ localStorage / cache nếu cùng thiết bị
@@ -1563,6 +1567,58 @@ class NetworkService {
     }
   }
 
+  private connectTertiaryMeshBroker(roomId: string, forceReconnect: boolean = false) {
+    if (this.isIntentionalDisconnect || !roomId) return;
+    const targetUrl = PRIMARY_BROKERS[2];
+    if (!targetUrl) return;
+    if (!forceReconnect && this.tertiaryClient && this.tertiaryClient.connected) return;
+    this.safeCloseTertiaryClient();
+    try {
+      const terClient = mqtt.connect(targetUrl, {
+        clientId: 'kc3d_ter_' + Math.random().toString(16).substring(2, 10),
+        clean: true,
+        connectTimeout: 4500,
+        reconnectPeriod: 4000,
+        keepalive: 30
+      });
+      this.tertiaryClient = terClient;
+      terClient.on('connect', () => {
+        if (this.isIntentionalDisconnect || this.tertiaryClient !== terClient) return;
+        const topics = this.getSubscriptionTopics();
+        if (topics.length === 0) return;
+        terClient.subscribe(topics, { qos: 0 }, (err) => {
+          if (!err) {
+            this.mqttHealthy = true;
+            this.setStatus('CONNECTED');
+            this.flushOfflineQueue();
+            this.notifyTelemetry();
+          }
+        });
+      });
+      terClient.on('message', (_topic, message) => {
+        try {
+          const rawStr = message.toString();
+          if (!rawStr) return;
+          const data = JSON.parse(rawStr) as CloudMessage;
+          this.deliverIncomingMessage(data);
+        } catch {}
+      });
+      terClient.on('error', () => {});
+    } catch {}
+  }
+
+  private safeCloseTertiaryClient() {
+    if (this.tertiaryClient) {
+      const old = this.tertiaryClient;
+      this.tertiaryClient = null;
+      try {
+        old.removeAllListeners();
+        old.on('error', () => {});
+        old.end(true);
+      } catch {}
+    }
+  }
+
   private connectSingleBrokerByRoom(roomId: string, forceReconnect: boolean = false) {
     if (this.isIntentionalDisconnect || !roomId) return;
 
@@ -1711,7 +1767,7 @@ class NetworkService {
     // sống duy nhất, không cần backoff dài; failoverStreak chỉ còn tăng để
     // telemetry quan sát.
     this.failoverStreak++;
-    this.mqttHealthy = Boolean(this.secondaryClient && this.secondaryClient.connected);
+    this.mqttHealthy = Boolean((this.secondaryClient && this.secondaryClient.connected) || (this.tertiaryClient && this.tertiaryClient.connected));
     if (!this.mqttHealthy) {
       this.setStatus('RECONNECTING');
     }
@@ -1877,7 +1933,7 @@ class NetworkService {
     if (this.consecutiveHttpFailures >= 4) {
       this.httpHealthy = false;
       const mqttLive = Boolean(
-        (this.client && this.client.connected) || (this.secondaryClient && this.secondaryClient.connected)
+        (this.client && this.client.connected) || ((this.secondaryClient && this.secondaryClient.connected) || (this.tertiaryClient && this.tertiaryClient.connected))
       );
       if (!mqttLive) {
         this.setStatus('RECONNECTING');
@@ -2021,7 +2077,7 @@ class NetworkService {
     this.consecutiveHttpFailures = 0;
     // Chỉ báo CONNECTED khi thật sự đang có client sống; vừa bấm nối lại thì là RECONNECTING
     const mqttLive = Boolean(
-      (this.client && this.client.connected) || (this.secondaryClient && this.secondaryClient.connected)
+      (this.client && this.client.connected) || ((this.secondaryClient && this.secondaryClient.connected) || (this.tertiaryClient && this.tertiaryClient.connected))
     );
     this.setStatus(mqttLive ? 'CONNECTED' : 'RECONNECTING');
     if (!this.isStaticHost && this.apiOrigins.length > 0) {
@@ -2046,7 +2102,7 @@ class NetworkService {
   private async flushOfflineQueue() {
     if (this.offlineQueue.length === 0 || !this.currentRoomId) return;
     const isMqttConnected = Boolean(
-      (this.client && this.client.connected) || (this.secondaryClient && this.secondaryClient.connected)
+      (this.client && this.client.connected) || ((this.secondaryClient && this.secondaryClient.connected) || (this.tertiaryClient && this.tertiaryClient.connected))
     );
     if (!isMqttConnected && (this.isStaticHost || !this.httpHealthy)) return;
 
@@ -2097,7 +2153,7 @@ class NetworkService {
 
     if (this.lastBroadcastedMqttQuizHash === quizHash) return true;
 
-    const activeClients = [this.client, this.secondaryClient].filter(
+    const activeClients = [this.client, this.secondaryClient, this.tertiaryClient].filter(
       (c): c is MqttClient => Boolean(c && c.connected)
     );
     // Đề cũng đi đường HTTPS dự phòng để HS nhận đủ bộ đề kể cả khi MQTT chết.
@@ -2144,7 +2200,7 @@ class NetworkService {
     if (this.singleQuestionSentKeys.has(sentKey)) return;
 
     this.publishFirebaseRelay(chunkMsg);
-    const activeClients = [this.client, this.secondaryClient].filter(
+    const activeClients = [this.client, this.secondaryClient, this.tertiaryClient].filter(
       (c): c is MqttClient => Boolean(c && c.connected)
     );
     if (activeClients.length === 0) return;
@@ -2174,7 +2230,7 @@ class NetworkService {
       this.broadcastQuizChunksOverMqtt(payload.quiz, qHash);
     }
 
-    const activeClients = [this.client, this.secondaryClient].filter(
+    const activeClients = [this.client, this.secondaryClient, this.tertiaryClient].filter(
       (c): c is MqttClient => Boolean(c && c.connected)
     );
     if (!this.currentRoomTopic || activeClients.length === 0) {
@@ -2429,7 +2485,7 @@ class NetworkService {
   private publishRetainedClearForRoom(cleanId: string) {
     if (!cleanId) return;
     const topicBase = `thptmangthit_kc3d_${cleanId}`;
-    const activeClients = [this.client, this.secondaryClient].filter(
+    const activeClients = [this.client, this.secondaryClient, this.tertiaryClient].filter(
       (c): c is MqttClient => Boolean(c && c.connected)
     );
     if (activeClients.length === 0) return;
@@ -2526,6 +2582,7 @@ class NetworkService {
     }
     this.safeCloseClient();
     this.safeCloseSecondaryClient();
+    this.safeCloseTertiaryClient();
     this.stopFirebaseRelay();
     this.mqttHealthy = false;
     this.currentRoomTopic = '';
