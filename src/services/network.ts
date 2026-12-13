@@ -1,6 +1,6 @@
 import mqtt, { MqttClient } from 'mqtt';
 import { CloudMessage, QuizItem } from '../types';
-import { isSensitiveCommand, signCommandSync } from '../utils/commandSign';
+import { isForeignControlCommand, isSensitiveCommand, signCommandSync } from '../utils/commandSign';
 import { failoverBackoffMs } from '../utils/netTiming';
 
 export interface BrokerEpochInfo {
@@ -47,6 +47,9 @@ export interface NetworkTelemetry {
   // lỗi nổi lên telemetry này và qua callback onPublishError để phía host biết phát đề hỏng.
   lastPublishError: string | null;
   publishErrorCount: number;
+  // Lệnh điều khiển LẠ (sai/thiếu chữ ký) phía HOST đã thấy trên topic phòng
+  // trong phiên này — CHỈ máy thầy hiển thị chỉ báo nhỏ; phía HS không hiện gì.
+  foreignCmdBlocked: number;
 }
 
 export interface PublishErrorInfo {
@@ -75,6 +78,12 @@ export const QOS1_MESSAGE_TYPES = new Set<string>([
   // HOST_HEARTBEAT cố ý KHÔNG nằm trong danh sách này: nhịp tim phát 1,2s/lần giữ QoS 0
   // (rớt 1 nhịp vô hại); chỉ BẢN RETAINED state của nó trên …/state mới đi QoS 1.
   'FORCE_START_MATCH',
+  // Lệnh LÀM MỚI PHÒNG / ĐỔI LỚP của thầy (chiêu xoá HS cũ để phòng nhận lại từ
+  // đầu): mất gói này là hai phía lệch nhau — host đã xoá trắng còn HS không hề
+  // biết để thoát ra — nên phải đi QoS 1 + hàng đợi như mọi tin sống còn khác
+  // (sửa 17/11/2026; trước đây bị bỏ sót khỏi cả hai danh sách, đi QoS 0 trần).
+  'CLEAR_ALL_STUDENTS',
+  'RESET_ROOM_SESSION',
   'QUESTION_START',
   // Lệnh Tạm dừng / Tiếp tục theo câu: sống còn cho đồng hồ của cả lớp (HS đông
   // cứng / chạy tiếp theo đúng gói này) — mất gói là lệch trạng thái dừng.
@@ -82,7 +91,11 @@ export const QOS1_MESSAGE_TYPES = new Set<string>([
   'MATCH_START',
   'FORCE_PULL_TO_WAITING',
   'GAME_SWITCHED',
-  'ENTER_CONFIRMED'
+  'ENTER_CONFIRMED',
+  // 🛡️ CHỐNG AI NGOÀI (18/11/2026): báo cáo vi phạm rời màn hình (HS → host,
+  // ký HMAC bằng khoá phòng qua commandSign.signViolationReportSync). Tối đa
+  // 1 tin/lần vi phạm nên không tạo tải thường trực; QoS 1 để không thất lạc.
+  'SCREEN_LEAVE_REPORT'
 ]);
 
 export function qosForMessageType(type: string | undefined | null): 0 | 1 {
@@ -203,9 +216,25 @@ export function packQuizIntoChunks(
 const PRIMARY_BROKERS = [
   'wss://broker.emqx.io:8084/mqtt',
   'wss://broker.hivemq.com:8884/mqtt',
-  'wss://test.mosquitto.org:8081/mqtt',
-  'wss://mqtt.eclipseprojects.io:443/mqtt'
+  // Sửa sự cố 13/12/2026: test.mosquitto.org + mqtt.eclipseprojects.io đã ngừng
+  // nhận kết nối MQTT (kiểm chứng độc lập 12/12/2026) — failover vào 2 broker
+  // chết chỉ làm chậm vòng nối lại. Thay bằng ConnectMQ (wss 8084, ẩn danh).
+  'wss://broker.connectmq.com:8084/mqtt'
 ];
+
+// KÊNH DỰ PHÒNG HTTPS (sửa sự cố 13/12/2026): học sinh quét QR vào được sân đấu
+// nhưng màn hình giáo viên vẫn 0 HS — hai phía không gặp nhau qua MQTT công
+// cộng (cổng wss 8084/8884 dễ bị mạng trường/nhà mạng chặn hoặc broker chập
+// chờn), trong khi trang vẫn tải bình thường qua HTTPS. Nay mọi tin sống còn
+// còn đi thêm một đường HTTPS thuần qua Firebase RTDB của thầy (POST khi gửi,
+// SSE EventSource khi nhận) song song MQTT; khử trùng theo _mid nên tin tới
+// bằng cả hai đường vẫn chỉ xử lý một lần. PLAYER_PING không đi đường này
+// (nhịp 5s x 200 HS quá nặng; hồ sơ đầy đủ resync định kỳ vẫn giữ lastSeen).
+const FIREBASE_RELAY_BASE =
+  'https://edumaster-online-default-rtdb.asia-southeast1.firebasedatabase.app/trochoi_rooms';
+const RELAY_SKIP_TYPES = new Set<string>(['PLAYER_PING']);
+const RELAY_MAX_AGE_MS = 15 * 60 * 1000;
+const RELAY_HEARTBEAT_MIN_INTERVAL_MS = 4000;
 
 // Ưu tiên Retry kết nối lại vào Broker chính ít nhất 2 lần (mỗi lần 3.5s) trước khi chuyển Broker dự phòng
 const MAX_RETRIES_PER_BROKER = 2;
@@ -368,14 +397,18 @@ const WORKER_SCRIPT = `
 `;
 
 class NetworkService {
-  // Đợt GIA CỐ TẢI (17/11/2026): MỖI MÁY CHỈ GIỮ 1 KẾT NỐI MQTT (client chính theo
-  // Mã Phòng / epoch của host). Client phụ song song thường trực đã BỎ: ở quy mô
-  // 200 HS nó nhân đôi số kết nối từ IP trường (~400) và nhân đôi mọi gói
-  // publish/subscribe qua broker công cộng — điểm nghẽn chạm trước tiên. Chống
-  // rớt broker nay dựa vào failover chủ động của client chính (thử lại có
-  // backoff + jitter, xem utils/netTiming) thay cho kết nối dự phòng thường trực.
-  // Field secondaryClient GIỮ LẠI (luôn null) để các điểm đọc "kênh nào đang
-  // sống" cũ giữ nguyên ngữ nghĩa: chỉ còn kênh chính quyết định.
+  // KIẾN TRÚC ĐƯỜNG TRUYỀN (khôi phục cơ chế gốc 17/11/2026 theo chỉ đạo của
+  // thầy, sau sự cố thực tế: bản 1-kết-nối sập ở câu 3 với 40 HS trong khi bản
+  // gốc chạy 40 HS "tẹt ga"): MỖI MÁY GIỮ 2 KẾT NỐI MQTT SONG SONG — client
+  // chính (theo Mã Phòng / epoch của host) + client MESH dự phòng ở broker
+  // còn lại của cặp {emqx, hivemq}. Mọi publish đi qua mọi client đang sống,
+  // mọi đường đều nhận (khử trùng _mid). Một broker chết/bị chặn thì đường
+  // kia gánh ngay — đây là cơ chế chống nghẽn/vượt chặn chính của bản gốc.
+  // Đợt gia cố tải trưa 17/11 từng cắt mesh để giảm số kết nối ở quy mô 200;
+  // thực tế lớp học cho thấy đánh đổi đó gây sập ở quy mô 40 nên đã hoàn lại.
+  // Các tối ưu KHÔNG thuộc đường truyền của đợt gia cố vẫn giữ: ping định
+  // tuyến host-only (players/<id>), nhịp ping/hồ sơ thích ứng theo quy mô
+  // phòng, HS không đăng ký players/+.
   private client: MqttClient | null = null;
   private secondaryClient: MqttClient | null = null;
   private activeBrokerUrl = '';
@@ -396,6 +429,11 @@ class NetworkService {
   private seenMsgQueue: string[] = [];
 
   private localBus: BroadcastChannel | null = null;
+  private relaySource: EventSource | null = null;
+  private relayRoomId = '';
+  private relaySentMids = new Set<string>();
+  private relayLastHeartbeatAt = 0;
+  private relayHealthy = false;
   private worker: Worker | null = null;
   private workerSupported = false;
 
@@ -437,10 +475,16 @@ class NetworkService {
   private retainedChunkCountByTopic = new Map<string, number>();
 
   // Đợt 5 (4B.2): Last-Will của phía HS — khi máy HS rớt hẳn (hết pin, đóng tab cưỡng
-  // bức, mất sóng), broker tự publish PLAYER_OFFLINE (QoS 1, retained) vào topic
-  // …/players/<id> để host đóng băng lastSeen và bắt đầu đếm 90s giữ chỗ ngay,
-  // thay vì phải chờ quá 15s không ping mới biết. Chỉ client CHÍNH mang will
+  // bức, mất sóng), broker tự publish PLAYER_OFFLINE (QoS 1) vào topic
+  // …/players/<id> để host bật cờ mất kết nối sớm thay vì chờ quá ngưỡng không
+  // ping mới biết. Chỉ client CHÍNH mang will
   // (client phụ không đặt will để tránh will bắn 2 lần cho cùng 1 sự kiện rớt).
+  // SỬA 17/11/2026: will KHÔNG retained nữa — bản retained làm will cũ nằm lại
+  // trên broker, bị phát lại mỗi lần host đăng ký lại players/+ (failover/mesh
+  // tự nối lại) và GHI ĐÈ hồ sơ retained của chính HS đó trên cùng topic; hai
+  // broker có kho retained riêng nên will "ma" ở một broker có thể sống dai hơn
+  // cả phiên. Bỏ retained: will chỉ tới host đang nghe trực tiếp, host vào sau/
+  // nghe lại vẫn còn cơ chế tuổi lastSeen để kết luận như thường.
   private playerWill: { playerId: string; studentId?: string } | null = null;
 
   // Đợt 8 (4C): vai trò của phía đang dùng service này — 'HOST' là phía duy nhất quyết
@@ -449,6 +493,9 @@ class NetworkService {
   private brokerRole: 'HOST' | 'STUDENT' | null = null;
   // Đợt 8 (4C.2): khoá phòng phía HOST dùng để ký lệnh điều khiển trong sendMessage.
   private roomKey: string | null = null;
+  // Bộ đếm lệnh điều khiển lạ phía HOST (xem isForeignControlCommand) — reset
+  // khi ngắt phiên, đưa lên telemetry để HostArenaView hiện chỉ báo kín đáo.
+  private foreignCmdBlockedCount = 0;
   // Đợt 8 (4C.1) phía HOST: broker/epoch đang công bố (lưu localStorage theo phòng để
   // F5 không làm epoch nhảy lui). hostBrokerIdx = -1 nghĩa là chưa nối thành công lần nào.
   private hostBrokerIdx = -1;
@@ -660,7 +707,7 @@ class NetworkService {
       topic: `${this.currentRoomTopic}/players/${this.playerWill.playerId}`,
       payload,
       qos: 1,
-      retain: true
+      retain: false
     };
   }
 
@@ -744,7 +791,8 @@ class NetworkService {
       quizChunksReceived: this.quizChunkProgressReceived,
       quizChunksTotal: this.quizChunkProgressTotal,
       lastPublishError: this.lastPublishError,
-      publishErrorCount: this.publishErrorCount
+      publishErrorCount: this.publishErrorCount,
+      foreignCmdBlocked: this.foreignCmdBlockedCount
     };
   }
 
@@ -1080,6 +1128,17 @@ class NetworkService {
       this.recordMsgId(data._mid);
     }
 
+    // Phía HOST: đếm THẦM lệnh điều khiển lạ (sai/thiếu chữ ký) phát tán trên
+    // topic phòng — đặt SAU khối khử trùng _mid nên lệnh của chính host dội
+    // lại không bao giờ bị đếm nhầm. Chỉ đếm + báo qua telemetry cho máy
+    // thầy; việc chặn thi hành vẫn do từng phía tự quyết như cũ, luồng tin
+    // không đổi. Lệnh lạ là sự kiện hiếm nên notifyTelemetry ở đây không
+    // thêm tải đáng kể.
+    if (this.brokerRole === 'HOST' && isForeignControlCommand(data as unknown as Record<string, unknown>, this.roomKey)) {
+      this.foreignCmdBlockedCount++;
+      this.notifyTelemetry();
+    }
+
     // Đợt 8 (4C.1): phía HS đi theo broker epoch do host công bố trong state/heartbeat —
     // xử lý ở tầng mạng TRƯỚC khi chuyển tin lên trên để lần chuyển broker diễn ra ngay.
     if (data.brokerEpoch) {
@@ -1149,6 +1208,9 @@ class NetworkService {
     if (this.isIntentionalDisconnect) return 'DISCONNECTED';
     // Socket MQTT đang sống là bằng chứng kết nối chắc chắn nhất
     if ((this.client && this.client.connected) || (this.secondaryClient && this.secondaryClient.connected)) {
+      return 'CONNECTED';
+    }
+    if (this.relayHealthy && this.relaySource) {
       return 'CONNECTED';
     }
     // Không còn socket nào sống mà trạng thái lưu vẫn là CONNECTED:
@@ -1269,9 +1331,13 @@ class NetworkService {
       }
     }
 
-    // 2. Kết nối Broker chính theo Mã Phòng — DUY NHẤT một kết nối mỗi máy
-    // (đợt gia cố tải: bỏ client phụ song song thường trực, xem ghi chú đầu class).
+    // 2. Kết nối Broker chính theo Mã Phòng + Broker song song dự phòng (mesh
+    // emqx + hivemq) — cơ chế gốc của thầy, khôi phục 17/11/2026 sau sự cố sập
+    // ở câu 3 khi chỉ còn 1 đường truyền: hai đường luôn sống song song, một
+    // đường chết thì đường kia gánh ngay, không có khoảng trống nối lại.
     this.connectSingleBrokerByRoom(cleanRoom, roomChanged);
+    this.connectSecondaryMeshBroker(cleanRoom, roomChanged);
+    this.startFirebaseRelay(cleanRoom);
 
     // 3. Đọc dữ liệu đồng bộ tức thời từ localStorage / cache nếu cùng thiết bị
     try {
@@ -1301,6 +1367,103 @@ class NetworkService {
     // (hoặc khi client chính đã nối sẵn từ trước và vẫn đang sống).
   }
 
+
+  /** Đường HTTPS dự phòng: nghe tin phòng qua SSE của Firebase RTDB. */
+  private startFirebaseRelay(roomId: string) {
+    if (typeof window === 'undefined' || typeof EventSource === 'undefined') return;
+    if (this.relaySource && this.relayRoomId === roomId) return;
+    this.stopFirebaseRelay();
+    this.relayRoomId = roomId;
+    try {
+      const url = `${FIREBASE_RELAY_BASE}/${encodeURIComponent(roomId)}/msgs.json?orderBy=%22%24key%22&limitToLast=300`;
+      const es = new EventSource(url);
+      this.relaySource = es;
+      const onEvent = (ev: MessageEvent) => {
+        try {
+          const parsed = JSON.parse(ev.data);
+          if (!parsed) return;
+          const data = parsed.data;
+          if (!data) return;
+          this.relayHealthy = true;
+          if (parsed.path === '/' && typeof data === 'object' && !data.type) {
+            // Bản chụp ban đầu: {pushId: msg, ...} theo thứ tự khoá tăng dần
+            Object.keys(data).sort().forEach(k => this.deliverRelayMessage(data[k]));
+          } else if (typeof data === 'object' && data.type) {
+            this.deliverRelayMessage(data);
+          }
+        } catch {}
+      };
+      es.addEventListener('put', onEvent as EventListener);
+      es.addEventListener('patch', onEvent as EventListener);
+      es.onopen = () => {
+        this.relayHealthy = true;
+        // Kênh HTTPS sống là bằng chứng kết nối thật: báo CONNECTED + bắn
+        // onConnected để phía HS gửi lại hồ sơ vào phòng ngay, kể cả khi
+        // MQTT bị chặn hoàn toàn trên mạng của máy này.
+        this.setStatus('CONNECTED');
+        this.fireOnConnectedIfDue();
+        this.flushOfflineQueue();
+        this.notifyTelemetry();
+      };
+      es.onerror = () => {
+        this.relayHealthy = false;
+        // EventSource tự nối lại ngầm; không đóng, không báo lỗi ồn.
+      };
+    } catch {}
+  }
+
+  private stopFirebaseRelay() {
+    if (this.relaySource) {
+      try { this.relaySource.close(); } catch {}
+      this.relaySource = null;
+    }
+    this.relayRoomId = '';
+    this.relayHealthy = false;
+  }
+
+  private deliverRelayMessage(msg: any) {
+    if (!msg || typeof msg !== 'object' || !msg.type) return;
+    // Bỏ tin relay quá cũ trong bản chụp ban đầu (phòng cũ tái dùng mã):
+    // hồ sơ/lệnh của phiên trước không được hồi sinh vào phiên này.
+    if (typeof msg._relayAt === 'number' && Date.now() - msg._relayAt > RELAY_MAX_AGE_MS) return;
+    const { _relayAt, ...clean } = msg;
+    this.deliverIncomingMessage(clean as CloudMessage);
+  }
+
+  /** Gửi 1 tin qua đường HTTPS dự phòng (không chặn luồng chính, lỗi thì thôi). */
+  private publishFirebaseRelay(payload: CloudMessage) {
+    if (typeof window === 'undefined' || !this.currentRoomId) return;
+    if (!payload || !payload.type || RELAY_SKIP_TYPES.has(payload.type)) return;
+    const mid = payload._mid || '';
+    if (mid && this.relaySentMids.has(mid)) return;
+    if (payload.type === 'HOST_HEARTBEAT') {
+      const now = Date.now();
+      if (now - this.relayLastHeartbeatAt < RELAY_HEARTBEAT_MIN_INTERVAL_MS) return;
+      this.relayLastHeartbeatAt = now;
+    }
+    if (mid) {
+      this.relaySentMids.add(mid);
+      if (this.relaySentMids.size > 5000) this.relaySentMids.clear();
+    }
+    // Đề đầy đủ đi đường QUIZ_CHUNK riêng; heartbeat relay bỏ mảng quiz cho nhẹ.
+    const body = JSON.stringify({
+      ...payload,
+      quiz: undefined,
+      _relayAt: Date.now()
+    });
+    if (body.length > 900 * 1024) return;
+    try {
+      fetch(`${FIREBASE_RELAY_BASE}/${encodeURIComponent(this.currentRoomId)}/msgs.json`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body,
+        keepalive: true
+      }).then(res => {
+        if (res.ok) this.relayHealthy = true;
+      }).catch(() => {});
+    } catch {}
+  }
+
   private getSubscriptionTopics(): string[] {
     if (!this.currentRoomTopic) return [];
     const topics = [
@@ -1320,14 +1483,72 @@ class NetworkService {
   }
 
   /**
-   * Đợt GIA CỐ TẢI (17/11/2026): client phụ song song thường trực đã BỎ — mỗi máy
-   * chỉ giữ ĐÚNG 1 kết nối MQTT (client chính). Hàm này giữ lại dưới dạng no-op
-   * để mọi điểm gọi cũ (nếu còn sót) không thể tạo lại kết nối thứ hai; khả năng
-   * chịu rớt broker do failover chủ động của client chính đảm nhiệm (backoff +
-   * jitter, utils/netTiming). secondaryClient vì thế luôn null.
+   * KHÔI PHỤC CƠ CHẾ GỐC (17/11/2026, theo chỉ đạo của thầy sau sự cố sập ở
+   * câu 3 với 40 HS): client phụ MESH song song thường trực — nối tới broker
+   * còn lại trong cặp {emqx, hivemq} (broker chính ở broker nào thì mesh ở
+   * broker kia). Mọi tin đều phát qua MỌI client đang sống (xem
+   * publishToSingleMqttBroker) và nhận qua cả hai đường (khử trùng theo
+   * _mid ở deliverIncomingMessage), nên một broker chết/bị chặn/bị bóp thì
+   * đường còn lại gánh ngay lập tức — không có cửa sổ mất kết nối chờ
+   * failover như khi chỉ có 1 kết nối. Client mesh tự nối lại ngầm
+   * (reconnectPeriod 4000 như bản gốc) và KHÔNG mang Last-Will (will chỉ ở
+   * client chính, tránh báo offline oan khi chỉ mesh rớt).
    */
-  private connectSecondaryMeshBroker(_roomId: string, _forceReconnect: boolean = false) {
-    return;
+  private connectSecondaryMeshBroker(roomId: string, forceReconnect: boolean = false) {
+    if (this.isIntentionalDisconnect || !roomId) return;
+    const primaryIdx = (this.pinnedBrokerIndex !== null && this.pinnedBrokerIndex >= 0)
+      ? this.pinnedBrokerIndex
+      : (hashRoomId(roomId) % 2);
+    const secondaryIdx = primaryIdx === 0 ? 1 : 0;
+    const targetUrl = PRIMARY_BROKERS[secondaryIdx];
+
+    if (
+      !forceReconnect &&
+      this.secondaryClient &&
+      this.secondaryClient.connected &&
+      this.secondaryBrokerUrl === targetUrl
+    ) {
+      return;
+    }
+
+    this.secondaryBrokerUrl = targetUrl;
+    this.safeCloseSecondaryClient();
+
+    try {
+      const secClient = mqtt.connect(targetUrl, {
+        clientId: 'kc3d_sec_' + Math.random().toString(16).substring(2, 10),
+        clean: true,
+        connectTimeout: 4500,
+        reconnectPeriod: 4000,
+        keepalive: 30
+      });
+      this.secondaryClient = secClient;
+
+      secClient.on('connect', () => {
+        if (this.isIntentionalDisconnect || this.secondaryClient !== secClient) return;
+        const topics = this.getSubscriptionTopics();
+        if (topics.length === 0) return;
+        secClient.subscribe(topics, { qos: 0 }, (err) => {
+          if (!err) {
+            this.mqttHealthy = true;
+            this.setStatus('CONNECTED');
+            this.flushOfflineQueue();
+            this.notifyTelemetry();
+          }
+        });
+      });
+
+      secClient.on('message', (_topic, message) => {
+        try {
+          const rawStr = message.toString();
+          if (!rawStr) return;
+          const data = JSON.parse(rawStr) as CloudMessage;
+          this.deliverIncomingMessage(data);
+        } catch {}
+      });
+
+      secClient.on('error', () => {});
+    } catch {}
   }
 
   private safeCloseSecondaryClient() {
@@ -1384,7 +1605,7 @@ class NetworkService {
         connectTimeout: 3500, // 3.5s timeout theo yêu cầu
         reconnectPeriod: 0,   // Không tự động reconnect ngầm để sequential failover chủ động kiểm soát
         keepalive: 30,
-        // Đợt 5 (4B.2): Last-Will PLAYER_OFFLINE (QoS 1, retained) — chỉ phía HS có will.
+        // Đợt 5 (4B.2): Last-Will PLAYER_OFFLINE (QoS 1, không retained — sửa 17/11/2026) — chỉ phía HS có will.
         ...(willOption ? { will: willOption } : {})
       });
       this.client = client;
@@ -1476,13 +1697,24 @@ class NetworkService {
   private triggerSequentialFailover(_reason: string) {
     if (this.isIntentionalDisconnect || !this.currentRoomId) return;
 
-    // Đợt GIA CỐ TẢI: không còn client phụ — client chính vừa rớt là mất kênh MQTT,
-    // báo RECONNECTING thật. failoverStreak tăng để các lần thử lại giãn dần
-    // (backoff + jitter): 200 máy cùng rớt vì broker/wifi chập chờn sẽ KHÔNG cùng
-    // lao vào nối lại một lúc (chống dồn dập đồng loạt tự làm nghẽn thêm).
+    // KHÔI PHỤC HÀNH VI GỐC (17/11/2026): client mesh song song đang sống thì
+    // kênh vẫn khoẻ (mqttHealthy theo mesh như bản gốc) và KHÔNG lật trạng
+    // thái RECONNECTING — tin vẫn chảy qua đường mesh trong lúc client chính
+    // nối lại. ĐÃ BỎ nhánh "khoá epoch" của đợt 8 (HS đã nhận epoch bị cấm tự
+    // nhảy broker, phải thử lại đúng broker của host tới 4 chu kỳ): khi broker
+    // của host chết thật, nhánh khoá này ghìm cả lớp ở broker chết trong khi
+    // trận vẫn chạy — đúng mẫu sự cố sập ở câu 3 ngày 17/11. Nay mọi phía đều
+    // failover tự do như bản gốc; epoch trong heartbeat chỉ còn là tín hiệu để
+    // HS TỰ HỘI TỤ về broker của host khi nghe thấy (maybeAdoptBrokerEpoch),
+    // không còn là khoá. Độ trễ thử lại cũng theo bản gốc (350ms/200ms cố
+    // định): có mesh gánh nên failover của client chính không còn là đường
+    // sống duy nhất, không cần backoff dài; failoverStreak chỉ còn tăng để
+    // telemetry quan sát.
     this.failoverStreak++;
-    this.mqttHealthy = false;
-    this.setStatus('RECONNECTING');
+    this.mqttHealthy = Boolean(this.secondaryClient && this.secondaryClient.connected);
+    if (!this.mqttHealthy) {
+      this.setStatus('RECONNECTING');
+    }
     this.isConnectingMqtt = false;
     if (this.failoverTimer) {
       clearTimeout(this.failoverTimer);
@@ -1499,30 +1731,8 @@ class NetworkService {
         if (!this.isIntentionalDisconnect && this.currentRoomId) {
           this.connectSingleBrokerByRoom(this.currentRoomId, true);
         }
-      }, failoverBackoffMs(this.failoverStreak));
+      }, 350);
       return;
-    }
-
-    // Đợt 8 (4C.1): phía HS ĐÃ vào phòng có host (đã nhận broker epoch) KHÔNG tự nhảy
-    // broker độc lập nữa — broker công cộng không liên thông, nhảy là mất host. Chỉ thử
-    // lại ĐÚNG broker host đang dùng; host đổi broker sẽ công bố epoch mới và HS theo sau.
-    // VAN AN TOÀN: quá 4 chu kỳ khoá liên tiếp (broker của host nhiều khả năng đã sập
-    // hẳn — epoch mới không thể tới được qua broker cũ) thì rơi xuống nhánh dò broker
-    // kế tiếp bên dưới; broker dò chỉ được GIỮ khi nghe thấy epoch mới hơn của host
-    // (xem probeReturnTimer trong connectSingleBrokerByRoom), không thì quay về.
-    if (this.brokerRole === 'STUDENT' && this.adoptedBrokerEpoch) {
-      this.gatedFailoverCycles++;
-      if (this.gatedFailoverCycles <= 4) {
-        this.currentBrokerRetries = 0;
-        this.notifyTelemetry();
-        setTimeout(() => {
-          if (!this.isIntentionalDisconnect && this.currentRoomId) {
-            this.connectSingleBrokerByRoom(this.currentRoomId, true);
-          }
-        }, failoverBackoffMs(this.failoverStreak));
-        return;
-      }
-      this.gatedFailoverCycles = 0;
     }
 
     // Đã thử lại đủ 2 lần trên Broker hiện tại nhưng vẫn lỗi -> Chuyển sang Broker tiếp theo trong danh sách dự phòng
@@ -1535,7 +1745,7 @@ class NetworkService {
       if (!this.isIntentionalDisconnect && this.currentRoomId) {
         this.connectSingleBrokerByRoom(this.currentRoomId, true);
       }
-    }, failoverBackoffMs(this.failoverStreak));
+    }, 200);
   }
 
   private safeCloseClient() {
@@ -1545,7 +1755,15 @@ class NetworkService {
       try {
         old.removeAllListeners();
         old.on('error', () => {});
-        old.end(true);
+        // SỬA SỰ CỐ 17/11/2026: đóng KÍN bằng end() (mqtt gửi DISCONNECT trước khi
+        // đóng socket) thay cho end(true) cưỡng bức. Đóng cưỡng bức làm socket rớt
+        // KHÔNG có DISCONNECT → broker tưởng HS sập mạng và bắn Last-Will
+        // PLAYER_OFFLINE OAN — mà hàm này được gọi trong mọi lần HS TỰ chuyển
+        // broker/nối lại (failover, nhận epoch mới, probe-return): mỗi lần tự nối
+        // lại là một will oan, cả lớp cùng chuyển là cả lớp cùng "mất kết nối".
+        // Rớt THẬT (mất sóng, sập nguồn, đóng tab cưỡng bức) thì socket tự chết
+        // không qua hàm này — broker vẫn bắn will đúng lúc cần.
+        old.end();
       } catch {}
     }
   }
@@ -1780,6 +1998,8 @@ class NetworkService {
       'RESYNC_STATE',
       'FORCE_PULL_TO_WAITING',
       'FORCE_START_MATCH',
+      'CLEAR_ALL_STUDENTS',
+      'RESET_ROOM_SESSION',
       'ENTER_CONFIRMED',
       'QUESTION_START',
       'MATCH_START',
@@ -1813,9 +2033,13 @@ class NetworkService {
     }
     this.flushOfflineQueue();
 
-    // Nếu MQTT chưa kết nối thì thử kết nối lại (chỉ còn client chính — đợt gia cố tải)
+    // Nếu MQTT chưa kết nối thì thử kết nối lại — cả client chính lẫn mesh
+    // song song (hành vi gốc, khôi phục 17/11/2026).
     if (!this.client || !this.client.connected) {
       this.connectSingleBrokerByRoom(this.currentRoomId, false);
+    }
+    if (!this.secondaryClient || !this.secondaryClient.connected) {
+      this.connectSecondaryMeshBroker(this.currentRoomId, false);
     }
   }
 
@@ -1876,6 +2100,8 @@ class NetworkService {
     const activeClients = [this.client, this.secondaryClient].filter(
       (c): c is MqttClient => Boolean(c && c.connected)
     );
+    // Đề cũng đi đường HTTPS dự phòng để HS nhận đủ bộ đề kể cả khi MQTT chết.
+    packed.forEach(chunk => this.publishFirebaseRelay(chunk.message));
     if (activeClients.length === 0) return false;
     this.lastBroadcastedMqttQuizHash = quizHash;
 
@@ -1917,6 +2143,7 @@ class NetworkService {
     const sentKey = `${quizHash}:${typeof qIndex === 'number' ? qIndex : 'x'}:${JSON.stringify(payload.question).length}`;
     if (this.singleQuestionSentKeys.has(sentKey)) return;
 
+    this.publishFirebaseRelay(chunkMsg);
     const activeClients = [this.client, this.secondaryClient].filter(
       (c): c is MqttClient => Boolean(c && c.connected)
     );
@@ -2040,12 +2267,14 @@ class NetworkService {
     // HOST_HEARTBEAT live + PLAYER_PING + feed giữ QoS 0 như quyết định Đợt 5.
     const liveQos: 0 | 1 = qosForMessageType(effectivePayload.type);
 
-    // Đợt GIA CỐ TẢI: PLAYER_PING là tin CHỈ host tiêu thụ (ghi lastSeen giữ
-    // chỗ) — phát thẳng vào topic players/<playerId> thay vì topic phòng, để
-    // broker chỉ giao cho host (đăng ký players/+) chứ KHÔNG fan-out tới mọi
-    // máy HS. Trước gia cố, ở 200 HS: 40 ping/s × phát kép 2 client × ~402
-    // subscription ≈ 32.000 lượt giao/s chỉ riêng ping — nghẽn wifi lớp +
-    // broker công cộng trước mọi điểm nghẽn khác. Sau gia cố: ~13 lượt/s.
+    // Đợt GIA CỐ TẢI + đợt cắt tải host 17/11: PLAYER_PING là tin CHỈ host
+    // tiêu thụ (ghi lastSeen giữ chỗ) — ping chỉ đi đường host-only
+    // players/<playerId>, để broker chỉ giao cho host (đăng ký players/+)
+    // chứ KHÔNG fan-out tới mọi máy HS.
+    // Lý do bỏ bản sao backup lên topic phòng (thêm ở đợt sửa sự cố 17/11):
+    // mỗi ping nhân 4 bản ở tầng MQTT khiến máy host phải parse ~4× số gói,
+    // trong khi đường players/+ đã ổn định. Đáp án vẫn đi topic phòng như
+    // cũ, không đổi.
     if (effectivePayload.type === 'PLAYER_PING' && effectivePayload.playerId) {
       const pingTopic = `${this.currentRoomTopic}/players/${effectivePayload.playerId}`;
       activeClients.forEach(c => {
@@ -2152,6 +2381,10 @@ class NetworkService {
 
     // 3. Gửi qua các Broker đã kết nối theo Mã Phòng
     this.publishToSingleMqttBroker(payload);
+
+    // 4. Đường HTTPS dự phòng song song (13/12/2026): MQTT bị chặn/chập chờn
+    // trên mạng thật thì tin vẫn tới qua Firebase RTDB; khử trùng theo _mid.
+    this.publishFirebaseRelay(payload);
   }
 
   async fetchActiveRoomId(): Promise<string | null> {
@@ -2273,6 +2506,7 @@ class NetworkService {
     // dùng chung service sẽ tự khai báo lại), tránh ký/đi theo epoch của phiên trước.
     this.brokerRole = null;
     this.roomKey = null;
+    this.foreignCmdBlockedCount = 0;
     this.adoptedBrokerEpoch = null;
     this.gatedFailoverCycles = 0;
     if (this.probeReturnTimer) {
@@ -2292,6 +2526,7 @@ class NetworkService {
     }
     this.safeCloseClient();
     this.safeCloseSecondaryClient();
+    this.stopFirebaseRelay();
     this.mqttHealthy = false;
     this.currentRoomTopic = '';
     this.currentRoomId = '';
